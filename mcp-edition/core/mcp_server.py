@@ -7,9 +7,10 @@ import stat
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Literal
+from typing import Annotated, Literal
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import BeforeValidator
 from starlette.responses import JSONResponse
 import uvicorn
 import reader_server as reader
@@ -100,15 +101,32 @@ async def get_calling_guide(ctx: Context) -> dict:
     with open(GUIDE_FILE, encoding="utf-8") as stream:
         return {"name": reader.REFERENCE_BOOK_NAME, "text": stream.read()}
 
+def _legacy_empty_filter(value: object) -> object:
+    """Accept an old empty filter without advertising it in tool schemas."""
+    return "all" if value == "" else value
+
+
+CategoryFilter = Annotated[
+    Literal["all", "literature", "web-fiction", "nonfiction", "science-tools", "humanities", "relay", "uncategorized"],
+    BeforeValidator(_legacy_empty_filter),
+]
+ProposalStatusFilter = Annotated[
+    Literal["all", "pending", "accepted", "rejected", "conflict"],
+    BeforeValidator(_legacy_empty_filter),
+]
+
+
 @mcp.tool()
-async def list_books(ctx: Context, category: Literal["", "literature", "web-fiction", "nonfiction",
-                                                    "science-tools", "humanities", "relay", "uncategorized"] = "") -> dict:
-    """List shared books and seven categories/counts. Omit category for all; pass a returned category ID to filter.
+async def list_books(ctx: Context, category: CategoryFilter = "all") -> dict:
+    """List shared books and seven categories/counts. Omit category or use 'all' for every category.
 
     Call get_calling_guide first if the workflow is unfamiliar. Category IDs never change book names/positions.
     Progress belongs to authenticated viewer_id (scope=self); unverified/missing saves use null, never another reader.
     """
-    return await api(ctx, "/api/books?" + urllib.parse.urlencode({"category": category, "progress_scope":"self"}))
+    query = {"progress_scope": "self"}
+    if category != "all":
+        query["category"] = category
+    return await api(ctx, "/api/books?" + urllib.parse.urlencode(query))
 
 @mcp.tool()
 async def read_book(name: str, ctx: Context, offset: int = 0, length: int = 3000) -> dict:
@@ -138,7 +156,7 @@ async def read_book(name: str, ctx: Context, offset: int = 0, length: int = 3000
 
 @mcp.tool()
 async def get_reading_progress(name: str, ctx: Context, reader_id: str = "") -> dict:
-    """Get your saved position by default, or another member's position in this shared bookshelf."""
+    """Get your saved position by default, or query another reader by exact ID or display name. Unknown/ambiguous names return an error and visible readers."""
     return await api(ctx, "/api/reading-progress?" + urllib.parse.urlencode({
         "name": name, "reader_id": reader_id}))
 
@@ -147,13 +165,14 @@ async def list_reading_progress(ctx: Context, name: str = "", reader_id: str = "
     """With name: existing per-book co-reader positions. Omit name: resume saved books.
 
     Cross-book defaults to your authenticated identity (latest 20, no pagination).
-    Another reader returns only their latest valid save. Target user excludes <1%
+    reader_id accepts exact ID first, then a unique display name. Unknown/ambiguous
+    names return an error and visible readers. Another reader returns only their latest valid save. Target user excludes <1%
     before choosing the latest. Legacy revision=0 may be valid; queries never save.
     Times include +08:00 (Asia/Shanghai). No limit/page/threshold bypass parameters.
     """
     if name:
-        return await api(ctx, "/api/reading-progress?" + urllib.parse.urlencode({
-            "name": name, "all": "1"}))
+        query = {"name": name, "reader_id": reader_id} if reader_id else {"name": name, "all": "1"}
+        return await api(ctx, "/api/reading-progress?" + urllib.parse.urlencode(query))
     return await api(ctx, "/api/reading-progress/resume?" + urllib.parse.urlencode({"reader_id":reader_id}))
 
 @mcp.tool()
@@ -277,14 +296,18 @@ async def propose_chapter(name: str, book_revision: str, operation: Literal['add
 
 
 @mcp.tool()
-async def list_proposals(name: str, ctx: Context, status: Literal['','pending','accepted','rejected','conflict'] = '',
+async def list_proposals(name: str, ctx: Context, status: ProposalStatusFilter = 'all',
                          offset: int = 0, limit: int = 20) -> dict:
     """List your own revision suggestions and decisions; administrators can see all for a book.
 
+    Omit status or use 'all' to include every status you can view.
     Paginated, limit 1..50. Accepted means applied to the ONE shared administrator draft, not published TXT.
     This tool neither records reading/review progress nor exposes the administrator's draft text.
     """
-    return await api(ctx, '/api/proposals?' + urllib.parse.urlencode(dict(name=name,status=status,offset=offset,limit=limit)))
+    query = dict(name=name, offset=offset, limit=limit)
+    if status != 'all':
+        query['status'] = status
+    return await api(ctx, '/api/proposals?' + urllib.parse.urlencode(query))
 
 
 class IdentityGate:
