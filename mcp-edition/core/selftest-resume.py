@@ -13,6 +13,7 @@ import tempfile
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+import member_store
 import reader_server as reader
 from progress_catalog import verified_position, saved_time
 
@@ -72,6 +73,15 @@ async def run():
             anchor=exact[1:41],book_revision='sha256:'+hashlib.sha256(exact.encode()).hexdigest())
         store = base/'data/progress.json'
         store.write_text(json.dumps({'version':1,'books':books},ensure_ascii=False),encoding='utf-8')
+        identity_path = str(base/'data/identities.json')
+        member_store.rename(identity_path, 'op001', '001', 'op001')
+        member_store.rename(identity_path, '004', '四号', '004')
+        member_store.rename(identity_path, 'user', '主人', 'user')
+        finn = member_store.create(identity_path, 'Finn', 'agent', 'mcp')['member']['id']
+        member_store.create(identity_path, '同名', 'agent', 'mcp')
+        member_store.create(identity_path, '同名', 'agent', 'mcp')
+        member_store.create(identity_path, 'op001', 'agent', 'mcp')
+        identity_before = Path(identity_path).read_bytes()
         before = store.read_bytes()
         hp,mp=port(),port(); origin=f'http://127.0.0.1:{hp}'
         env=dict(os.environ,READER_CLOUD='1',READER_PORT=str(hp),READER_MCP_PORT=str(mp),
@@ -79,7 +89,7 @@ async def run():
                  READER_MCP_004_KEY_FILE=str(base/'state/urlkey'))
         logs=open(base/'test.log','w+',encoding='utf-8')
         processes=[subprocess.Popen([sys.executable,str(base/n)],env=env,stdout=logs,stderr=logs)
-                   for n in ('reader_server.py','publication_store.py','publication_mapping.py','publication_plan.py','publication_service.py','mcp_server.py')]
+                   for n in ('reader_server.py','mcp_server.py')]
         try:
             async with httpx.AsyncClient(trust_env=False) as http:
                 for _ in range(100):
@@ -123,6 +133,21 @@ async def run():
                                 assert own['entries'][0]['location_status']=='legacy_anchor_verified'
                                 assert own['entries'][1]['offset']==0
                                 assert own['entries'][0]['last_read_at']=='2026-10-21T12:11:30+08:00'
+                            canonical = await call('list_reading_progress', {'reader_id':'op001'})
+                            assert await call('list_reading_progress', {'reader_id':'001'}) == canonical
+                            assert (await call('list_reading_progress', {'reader_id':'Finn'}))['reader_id'] == finn
+                            assert (await call('list_reading_progress', {'reader_id':'Finn'}))['entries'] == []
+                            for tool, args in [('list_reading_progress', {}), ('get_reading_progress', {'name':'legacy.txt'}),
+                                               ('list_reading_progress', {'name':'legacy.txt'})]:
+                                missing = await call(tool, dict(args, reader_id='missing-reader'))
+                                assert missing['ok'] is False and missing['error']=='reader_not_found'
+                                assert any(row['reader_id']==finn and row['display_name']=='Finn' for row in missing['readers'])
+                                assert 'test-' not in json.dumps(missing)
+                                ambiguous = await call(tool, dict(args, reader_id='同名'))
+                                assert ambiguous['error']=='ambiguous_reader' and len(ambiguous['candidates'])==2
+                            by_id = await call('get_reading_progress', {'name':'own-21.txt','reader_id':'op001'})
+                            assert await call('get_reading_progress', {'name':'own-21.txt','reader_id':'001'}) == by_id
+                            assert await call('list_reading_progress', {'name':'own-21.txt','reader_id':'001'}) == by_id
                             peer=await call('list_reading_progress',{'reader_id':'user'})
                             assert len(peer['entries'])==1 and peer['entries'][0]['name']=='valid-user.txt'
                             assert peer['max_entries']==1 and peer['reader_id']=='user'
@@ -144,6 +169,7 @@ async def run():
                             return indexed
             await visit('op001'); await visit('004')
             assert store.read_bytes()==before, 'queries/read_book mutated reading data'
+            assert Path(identity_path).read_bytes()==identity_before
             async with httpx.AsyncClient(trust_env=False,headers={'X-Who-Token':'test-user'}) as owner:
                 own=(await owner.get(origin+'/api/reading-progress/resume')).json()
                 assert own['max_entries']==20 and len(own['entries'])==3

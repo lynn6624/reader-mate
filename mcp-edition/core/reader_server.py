@@ -133,6 +133,30 @@ def publication_request(function):
 
 
 # ---------------------------------------------------------------- 基础工具
+def resolve_progress_reader(query, viewer):
+    """Resolve names only within this authenticated, shared bookshelf."""
+    profiles = member_profiles()
+    visible = set(profiles) | set(load_identities())
+    for records in load_progress().get("books", {}).values():
+        if isinstance(records, dict):
+            visible.update(ident for ident in records if isinstance(ident, str) and isinstance(records[ident], dict))
+    visible.add(viewer)
+    readers = [{"reader_id": ident, "display_name": profiles.get(ident, {}).get("nickname") or ident}
+               for ident in sorted(visible)]
+    if not query:
+        return viewer, None
+    if query in visible:
+        return query, None
+    matches = [row for row in readers if row["display_name"] == query]
+    if len(matches) == 1:
+        return matches[0]["reader_id"], None
+    error = dict(ok=False, error="ambiguous_reader" if matches else "reader_not_found",
+                 query=query, readers=readers)
+    if matches:
+        error["candidates"] = matches
+    return None, error
+
+
 def now_iso():
     return datetime.now().isoformat(timespec="seconds")
 
@@ -1668,9 +1692,9 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
         query = self._query()
         if set(query) - {"reader_id"} or any(len(values) != 1 for values in query.values()):
             return self._err("跨书查询只接受 reader_id，不支持 limit 或翻页参数")
-        target = (query.get("reader_id") or [""])[0] or viewer
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", target):
-            return self._err("reader_id 不合法")
+        target, error = resolve_progress_reader((query.get("reader_id") or [""])[0], viewer)
+        if error:
+            return self._json(error)
         maximum = 20 if target == viewer else 1
         candidates = []
         for name, by_who in (load_progress().get("books") or {}).items():
@@ -2054,9 +2078,9 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
                        for who, v in sorted(by_who.items()) if isinstance(v, dict) and v]
             return self._json({"ok": True, "name": name, "viewer_id": viewer,
                                "book_revision": book_revision, "progress": entries})
-        target = (q.get("reader_id") or [""])[0] or viewer
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", target):
-            return self._err("reader_id 不合法")
+        target, error = resolve_progress_reader((q.get("reader_id") or [""])[0], viewer)
+        if error:
+            return self._json(error)
         value = by_who.get(target)
         entry = progress_view(value, target, text, book_revision) if isinstance(value, dict) and value else None
         return self._json({"ok": True, "name": name, "viewer_id": viewer,

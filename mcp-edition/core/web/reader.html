@@ -2679,6 +2679,9 @@ function progressReaderLabel(readerId){
   const alias = readerLabel(readerId);
   return alias === readerId ? readerId : readerId + "（" + alias + "）";
 }
+function progressDisplayName(readerId){
+  return readerId === state.viewerId ? "我" : readerLabel(readerId);
+}
 function visibleHighlights(){
   return notesCache.list.filter(h => (!h.location_status || h.location_status === "ok") &&
     h.start < (state.book.text_base||0)+state.book.text.length && h.end>(state.book.text_base||0) &&
@@ -3064,7 +3067,7 @@ async function loadSharedProgress(){
       dot.className = "progressDot";
       dot.style.background = highlightColor(id);
       const name = document.createElement("span");
-      name.textContent = progressReaderLabel(id) + (id === state.viewerId ? "（我）" : "");
+      name.textContent = progressDisplayName(id);
       const pct = document.createElement("span");
       pct.className = "progressPct";
       pct.textContent = safePosition ? percent + "%" : "位置待核对";
@@ -3134,7 +3137,7 @@ async function loadLatestOverview(){
       dot.className = "progressDot";
       dot.style.background = highlightColor(id);
       const name = document.createElement("span");
-      name.textContent = progressReaderLabel(id) + (id === data.viewer_id ? "（我）" : "");
+      name.textContent = progressDisplayName(id);
       const pct = document.createElement("span");
       pct.className = "progressPct";
       const fraction = progress && Number(progress.percent);

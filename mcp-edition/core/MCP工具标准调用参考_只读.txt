@@ -6,7 +6,7 @@
 
 1. list_books({})
    从 books 里选一本，记下准确的 name。
-   返回还含 categories（七类的 id、名称、书籍数）。按分类读取目录用 list_books({"category":"literature"})；省略 category 保持返回全部书籍。有效分类 ID：literature＝文学小说，web-fiction＝网络文学，nonfiction＝随笔与纪实，science-tools＝科普与工具，humanities＝人文社科，relay＝接龙，uncategorized＝待分类。人文社科用于哲学、心理学、社会学、性别研究、传播学、思想史等理论及研究著作，可调用 list_books({"category":"humanities"}) 查看目录。nonfiction 仅更名，原分类 ID 和用户已设置的分类保留，不会自动移动书籍。分类仅为书籍元数据，不改变文件名、原文偏移或权限；普通共读身份只能浏览分类。
+   返回还含 categories（七类的 id、名称、书籍数）。按分类读取目录用 list_books({"category":"literature"})；省略 category 或传 "all" 返回全部书籍。有效分类 ID：literature＝文学小说，web-fiction＝网络文学，nonfiction＝随笔与纪实，science-tools＝科普与工具，humanities＝人文社科，relay＝接龙，uncategorized＝待分类。人文社科用于哲学、心理学、社会学、性别研究、传播学、思想史等理论及研究著作，可调用 list_books({"category":"humanities"}) 查看目录。nonfiction 仅更名，原分类 ID 和用户已设置的分类保留，不会自动移动书籍。分类仅为书籍元数据，不改变文件名、原文偏移或权限；普通共读身份只能浏览分类。
 
 2. get_reading_progress({"name":"实际文件名.txt"})
    默认读取当前令牌对应身份自己的进度。返回的 revision 是保存时要带的 expected_revision；没有记录时 revision 为 0，offset 从 0 开始。若 progress.location_status 表示正文变化或位置不能可靠核对，先重新查看正文，不要盲用旧 offset。
@@ -28,7 +28,7 @@
 - MCP list_books 的 offset/percent/chapter/read_at 现在属于认证的 viewer_id（progress_scope=self），category 筛选与全量目录一致；无可验证的本人保存记录时 offset/percent/read_at 为 null，不能当作真实 0%。它不是跨身份进度来源。人类前端的原书架进度逻辑不变。
 
 - list_reading_progress({"name":"实际文件名.txt"})：查看该书各共读身份的已保存位置；这不是实时在线状态。
-- get_reading_progress({"name":"实际文件名.txt","reader_id":"真实身份ID"})：查看指定共读者的位置。真实身份 ID 以返回数据为准，昵称和颜色不是身份凭据。
+- get_reading_progress({"name":"实际文件名.txt","reader_id":"真实身份ID"})：查看指定共读者的位置。reader_id 可传内部 ID 或显示名，先精确匹配内部 ID，再匹配唯一显示名。不存在时返回 reader_not_found，重名时返回 ambiguous_reader，错误中包含有权查询的 readers 名单，重名另含 candidates。未传 reader_id 时继续查询本人；显示名仅用于只读查询。
 - get_highlights({"name":"实际文件名.txt","chapter_id":"正文中的章节名","offset":0,"limit":100})：读取一个章节的共读划线，默认所有有权限的身份。可选 author_id 仅用于筛选，分页依返回结果继续。
 - list_comments({"name":"实际文件名.txt","offset":0,"limit":200})：不知道章节名时，分页查这本书的旧版划线列表，从返回项识别 chapter_id。
 - get_annotations({"name":"实际文件名.txt","highlight_id":"返回的划线ID"})：读取某条划线下所有身份的批注。
@@ -49,7 +49,7 @@ MCP 连接由服务器验证身份令牌或已配置的专用 URL。工具写入
 1. 先用read_book读取正式原文，保留book_revision。
 2. propose_edit({"name":"实际文件名.txt","book_revision":"read_book返回值","operation":"replace","quote":"准确原文片段","replacement":"建议替换文字","reason":"修改理由"})。operation还可为delete、insert_before、insert_after；插入以非空quote作为锚点。删除时replacement留空。服务端定位原文；重复原文必须提供紧邻context_before/context_after，或已有准确UTF-16 start，不要猜偏移。单次原文与建议内容各最多4000 UTF-16单位。
 3. propose_chapter({"name":"实际文件名.txt","book_revision":"read_book返回值","operation":"add","quote":"选中的章节标题","title":"建议章名","reason":"理由"})。update/delete用chapter_id或唯一target_title指定正式目录中的目标；update不传quote则保留位置，传quote可建议移动。parent_title省略保留原上级，空字符串表示顶层；不唯一时拒绝。
-4. list_proposals({"name":"实际文件名.txt","status":"pending","offset":0,"limit":20})查询本身份建议；status可为pending/accepted/rejected/conflict或空（全部），limit为1—50，后续页使用next_offset。相同身份的完全相同建议返回原ID。
+4. list_proposals({"name":"实际文件名.txt","status":"pending","offset":0,"limit":20})查询本身份建议；status 可为 pending、accepted、rejected 或 conflict，省略或传 "all" 查询全部状态，limit为1—50，后续页使用next_offset。相同身份的完全相同建议返回原ID。
 5. 管理员在阅读器打开本书，点击“修订审批”，预览、手动调整后接受或拒绝。accepted仅表示已写入共享草稿，正式TXT仍为原版；rejected不改变草稿。冲突建议不能强行套用，应重新核对后提交。原文版本改变后，不能把旧建议当成新版建议继续应用。
 
 只建议明确广告、水印、乱码、错字、异常重复和章节问题。专名、译名、特殊措辞及存疑标点只说明疑点，由人类判断；不补写、改写或删减情节。普通批注和修订建议分开保存。审批与发布不是同一操作；只有管理员在前端校验影响并明确确认后，才将整份共享草稿发布成正式TXT。引用被删除、替换或无法可靠迁移时整次拒绝，原文和共读记录保留。发布、回滚及历史清理没有面向Agent的MCP工具。

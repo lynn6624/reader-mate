@@ -130,7 +130,12 @@ def browser(web, portal, human):
                 page.reload(); page.wait_for_function('typeof state!=="undefined" && state.viewerId==="004" && state.book')
                 assert page.evaluate('readerLabel("004")') == name
                 page.locator('#btnLib').click(); page.locator('[data-tab="progress"]').click()
-                page.wait_for_function('(n)=>document.querySelector("#progressList").textContent.includes(n)', arg=name)
+                page.wait_for_function('document.querySelector("#progressList .progressHead")')
+                assert '我' in page.locator('#progressList').inner_text()
+                page.locator('[data-tab="overview"]').click()
+                page.wait_for_function('document.querySelector("#overviewList .progressHead")')
+                assert page.locator('#overviewList .progressHead').filter(has_text='我').count() >= 1
+                assert '004（' not in page.locator('#overviewList').inner_text()
                 assert not errors, errors
                 context.close()
                 context = chrome.new_context(viewport={'width': width, 'height': 844})
