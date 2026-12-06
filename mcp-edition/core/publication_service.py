@@ -12,7 +12,7 @@ from pathlib import Path
 import book_drafts as drafts
 import navigation as nav
 from publication_plan import build_candidate
-from publication_store import ConflictError, ValidationError, PublicationError
+from publication_store import ConflictError, ValidationError, PublicationError, HistoryCapacityError
 
 
 MAX_DOCUMENT = 8 * 1024 * 1024
@@ -137,6 +137,11 @@ class Controller:
 
     def _public(self, snapshot, candidate, action, publication_id=None):
         issues = candidate.get('issues', [])
+        blockers = []
+        try:
+            self.store.check_history_capacity(snapshot['name'])
+        except HistoryCapacityError as exc:
+            blockers.append(dict(code='history_capacity', message=str(exc)))
         raw_summary=candidate.get('summary',{})
         summary=dict(raw_summary,old_units=raw_summary.get('source_units',0),
             new_units=raw_summary.get('target_units',0),edit_count=raw_summary.get('operations',0),
@@ -146,7 +151,7 @@ class Controller:
             progress_count=raw_summary.get('progress_records',0),
             chapter_count=len((candidate.get('new_navigation') or snapshot['draft']).get('items',[])))
         return dict(name=snapshot['name'], action=action,
-            can_commit=bool(candidate.get('ok')), summary=summary,
+            can_commit=bool(candidate.get('ok')) and not blockers, summary=summary, blockers=blockers,
             issues=issues[:100], issues_total=len(issues),
             preview_digest=self._binding(snapshot, action, publication_id),
             base_revision='sha256:' + hashlib.sha256(snapshot['source']).hexdigest(),

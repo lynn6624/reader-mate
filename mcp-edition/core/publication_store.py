@@ -43,6 +43,10 @@ class ConflictError(PublicationError):
     status = 409
 
 
+class HistoryCapacityError(ConflictError):
+    """Recovery materials must be explicitly cleaned before another commit."""
+
+
 class ValidationError(PublicationError):
     status = 400
 
@@ -549,6 +553,14 @@ class Store:
                 total += path.stat().st_size
         return total
 
+    def check_history_capacity(self, name):
+        with self.barrier():
+            bucket = self._bucket(name)
+            count = sum(path.is_dir() for path in bucket.iterdir()) if bucket.exists() else 0
+            _check(count < MAX_HISTORY_PER_BOOK,
+                   f"当前已保留 {MAX_HISTORY_PER_BOOK} 份恢复记录。请先预览并明确清理一份旧记录，再重新校验发布或回滚影响。",
+                   HistoryCapacityError)
+
     def commit(self, name, request_id, replacements, report):
         key, ident = _name(name), _request(request_id)
         _check(isinstance(replacements, dict) and 1 <= len(replacements) <= 6,
@@ -593,8 +605,7 @@ class Store:
                        "Publication head and request ledger disagree")
                 _check(head["book_revision"] == "sha256:" + _digest(self._target(name, "书库/" + name)),
                        "Book bytes changed outside its publication head", ConflictError)
-            _check(sum(p.is_dir() for p in bucket.iterdir()) < MAX_HISTORY_PER_BOOK,
-                   "This book retains three histories; preview and explicitly clean an older one first", ConflictError)
+            self.check_history_capacity(name)
             created = datetime.now(timezone.utc).isoformat(timespec="microseconds")
             new_head = {"schema_version": 1, "name": name, "publication_id": ident,
                         "generation": (head["generation"] if head else 0) + 1,
@@ -620,7 +631,9 @@ class Store:
                 rows.append({"target": relative, "old_sha": old_sha, "new_sha": _sha(raw) if raw is not None else None,
                              "old_size": old_size, "new_size": new_size})
                 estimate += old_size + new_size
-            _check(self._usage() + estimate <= MAX_HISTORY_BYTES, "Publication history exceeds 256 MiB; explicitly clean old histories first", ConflictError)
+            _check(self._usage() + estimate <= MAX_HISTORY_BYTES,
+                   "恢复材料总大小将超过 256 MiB。请先预览并明确清理旧记录，再重新校验发布或回滚影响。",
+                   HistoryCapacityError)
             # Keep the request's payload binding even if PREPARED is discarded.
             _atomic(bucket / "bindings.json", raw=binding_raw)
             _mkdir(history)

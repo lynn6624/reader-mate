@@ -279,6 +279,43 @@ def run():
                         if artifacts:
                             page.screenshot(path=str(artifacts / "cleanup-history-390.png"), full_page=True)
                         page.locator("#publicationClose").click()
+                        for sequence in (1, 2):
+                            plan = request("/api/publication/preview", {"name": NAME})[1]
+                            assert plan["can_commit"]
+                            request("/api/publication/commit", dict(name=NAME, preview_digest=plan["preview_digest"],
+                                request_id="quota_browser_publish_%04d" % sequence))
+                        open_publication()
+                        at_capacity = protected()
+                        page.locator("#publicationPreview").tap()
+                        page.wait_for_function("publicationState.preview?.valid && !publicationState.busy")
+                        assert not page.evaluate("publicationState.preview.canCommit")
+                        assert page.locator("#publicationAcknowledgeLabel").is_visible()
+                        assert page.locator("#publicationAcknowledge").is_disabled()
+                        assert "3 份恢复记录" in page.locator("#publicationConfirmHint").inner_text()
+                        assert "清理" in page.locator("#publicationConfirmHint").inner_text()
+                        assert "This book" not in page.locator("#publicationMessage").inner_text()
+                        label_box = page.locator("#publicationAcknowledgeText").bounding_box()
+                        page.touchscreen.tap(label_box["x"] + 12, label_box["y"] + 12)
+                        assert not page.locator("#publicationAcknowledge").is_checked()
+                        assert protected() == at_capacity
+                        assert len(request("/api/publication/history" + query)[1]["items"]) == 3
+                        page.locator("#publicationHistory input[data-publication-id]").first.check()
+                        page.locator("#publicationCleanupPreview").tap()
+                        page.wait_for_function("publicationState.preview?.action==='cleanup' && !publicationState.busy")
+                        page.locator("#publicationAcknowledgeText").tap()
+                        assert page.locator("#publicationAcknowledge").is_checked()
+                        page.locator("#publicationConfirm").tap()
+                        page.wait_for_function("!publicationState.busy && publicationState.preview===null")
+                        assert protected() == at_capacity
+                        page.locator("#publicationPreview").tap()
+                        page.wait_for_function("publicationState.preview?.valid && !publicationState.busy")
+                        assert page.locator("#publicationAcknowledge").is_enabled()
+                        page.locator("#publicationAcknowledgeText").tap()
+                        assert page.locator("#publicationAcknowledge").is_checked()
+                        page.locator("#publicationConfirm").tap()
+                        page.wait_for_function("publicationDialog.hidden && !publicationState.busy")
+                        assert len(request("/api/publication/history" + query)[1]["items"]) == 3
+                        print("PASS quota UI: mobile touch, explicit capacity reason, no silent deletion, separately confirmed cleanup, re-preview and publication", flush=True)
                         context.close()
                         for width in (320, 1280):
                             context = browser.new_context(viewport={"width": width, "height": 844})

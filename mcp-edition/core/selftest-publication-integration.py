@@ -340,11 +340,12 @@ def run():
             request("/api/publication/commit", dict(name=BOOK, preview_digest=second_preview["preview_digest"], request_id="integration_publish_0002"))
             second_id = next(row["publication_id"] for row in request("/api/publication/history" + query(BOOK))[1]["items"] if row["can_rollback"])
             second_rollback = request("/api/publication/rollback-preview", dict(name=BOOK, publication_id=second_id))[1]
-            assert second_rollback["can_commit"]
+            assert not second_rollback["can_commit"]
+            assert second_rollback["blockers"][0]["code"] == "history_capacity"
             rollback_payload = dict(name=BOOK, publication_id=second_id, preview_digest=second_rollback["preview_digest"], request_id="integration_rollback_0002")
             full = canonical()
             limited = request("/api/publication/rollback", rollback_payload, status=409)[1]
-            assert "three histories" in limited["error"] and canonical() == full
+            assert "恢复记录" in limited["error"] and "清理" in limited["error"] and canonical() == full
             obsolete = next(row["publication_id"] for row in request("/api/publication/history" + query(BOOK))[1]["items"]
                             if row["action"] == "rollback" and row["can_cleanup"])
             capacity_plan = request("/api/publication/cleanup-preview", dict(name=BOOK, publication_ids=[obsolete]))[1]
