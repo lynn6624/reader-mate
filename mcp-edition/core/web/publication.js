@@ -28,7 +28,8 @@ publicationDialog.innerHTML=`<section class="rm-review-body" role="dialog" aria-
 <p id="publicationMessage" role="status" aria-live="polite"></p>
 <article id="publicationPreviewCard" class="rm-review-card" hidden>
 <h3 id="publicationPreviewTitle"></h3><div id="publicationSummary"></div><div id="publicationIssues"></div>
-<label id="publicationAcknowledgeLabel" class="rm-publication-check"><input id="publicationAcknowledge" type="checkbox"><span id="publicationAcknowledgeText"></span></label>
+<label id="publicationAcknowledgeLabel" class="rm-publication-check"><input id="publicationAcknowledge" type="checkbox" aria-describedby="publicationConfirmHint"><span id="publicationAcknowledgeText"></span></label>
+<p id="publicationConfirmHint" role="status" aria-live="polite"></p>
 <button id="publicationConfirm" class="btn primary" type="button" disabled>确认发布</button>
 <button id="publicationRetry" class="btn" type="button" hidden>重试本次确认</button>
 </article>
@@ -73,7 +74,7 @@ function publicationSync(){
 function publicationInvalidate(message=''){
   if(publicationState.preview)publicationState.preview.valid=false;
   $('#publicationAcknowledge').checked=false;
-  if(message)$('#publicationMessage').textContent=message;
+  if(message){$('#publicationMessage').textContent=message;$('#publicationConfirmHint').textContent=message;}
   publicationSync();
 }
 function refreshPublicationControls(){
@@ -192,8 +193,12 @@ function publicationRenderPreview(preview){
     $('#publicationAcknowledgeText').textContent=rollback?'我已核对影响，确认回滚正文并迁移当前批注和阅读进度。':'我已核对影响，确认发布本书整份共享草稿。';
     $('#publicationConfirm').textContent=rollback?'确认回滚':'确认发布整份草稿';
   }
-  $('#publicationAcknowledgeLabel').hidden=!preview.canCommit;
-  $('#publicationMessage').textContent=preview.canCommit?'校验完成。请核对摘要，再勾选确认。':'当前不能提交。已有内容和记录保留，请处理异常或重新校验。';
+  $('#publicationAcknowledgeLabel').hidden=false;
+  const blockers=Array.isArray(result.blockers)?result.blockers:[];
+  const reason=blockers.map(item=>item.message).filter(message=>typeof message==='string').join(' ');
+  const message=preview.canCommit?'校验完成。请核对摘要，再勾选确认。':reason||'当前有定位异常，请先核对处理，再重新校验。';
+  $('#publicationMessage').textContent=message;
+  $('#publicationConfirmHint').textContent=message;
   publicationSync();
 }
 async function publicationPreview(action,publicationId=''){
@@ -236,7 +241,9 @@ async function publicationCommit(retry){
   try{result=await publicationApi(attempt.path,attempt.payload);}
   catch(error){
     publicationState.retryable=error.retryable===true;
-    $('#publicationMessage').textContent=error.message+(publicationState.retryable?' 上次确认结果尚未确定；可重试本次确认，或重新校验当前状态。':' 请重新校验影响，再确认。');
+    const message=error.message+(publicationState.retryable?' 上次确认结果尚未确定；可重试本次确认，或重新校验当前状态。':'');
+    $('#publicationMessage').textContent=message;
+    $('#publicationConfirmHint').textContent=message;
   }
   if(!result){publicationState.busy=false;publicationSync();return;}
   publicationState.attempt=null;publicationState.retryable=false;publicationState.preview=null;
