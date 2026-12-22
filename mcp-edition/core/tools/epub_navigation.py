@@ -1,5 +1,6 @@
 """Strict, bounded EPUB -> one stable TXT plus native navigation. Standard library only."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 import posixpath
@@ -105,7 +106,7 @@ def extract_document(source):
             if item is None:raise ValueError('EPUB spine引用未定义正文，拒绝部分导入')
             ordered.append(item)
         if not ordered:raise ValueError('EPUB阅读顺序为空')
-        documents={};texts=[];global_units=global_py=0;warnings=[];body_headings=[];image_only=set()
+        documents={};texts=[];global_units=global_py=0;warnings=[];body_headings=[];image_only={}
         if title:
             texts.append(title+'\n\n');global_units=len(texts[0].encode('utf-16-le'))//2;global_py=len(texts[0])
         for item in ordered:
@@ -114,7 +115,7 @@ def extract_document(source):
             if 'nav' in item['properties']:continue
             if item['media'].startswith('image/'):
                 if path not in names:raise ValueError('EPUB封面资源缺失')
-                image_only.add(path)
+                image_only[path]=set()
                 warnings.append('已忽略不含文字的图片资源');continue
             if item['media'] not in ('application/xhtml+xml','text/html') and not (not item['media'] and path.lower().endswith(('.xhtml','.html','.htm'))):raise ValueError('EPUB spine含不支持的正文类型')
             document=read_xml(path);builder=Builder()
@@ -123,7 +124,8 @@ def extract_document(source):
             builder.visit(body);text=''.join(builder.parts).rstrip()
             if not text:
                 if any(tag(n) in ('img','svg','image') for n in body.iter()):
-                    image_only.add(path)
+                    # No text was emitted, so the builder still holds the page's IDs.
+                    image_only[path]={ident for ident,count in Counter(builder.pending).items() if count==1}
                     warnings.append('已忽略不含文字的图片页面');continue
                 raise ValueError('EPUB spine有空白正文，拒绝伪成功导入')
             documents[path]=dict(base=global_units,py=global_py,anchors=builder.anchors,length=len(text.encode('utf-16-le'))//2,
@@ -182,11 +184,12 @@ def extract_document(source):
             target=item.pop('target')
             if target is None:continue
             path,fragment=target;document=documents.get(path)
-            if document is None and path in image_only and not fragment:
+            if document is None and path in image_only and (not fragment or fragment in image_only[path]):
                 position=next(i for i,resource in enumerate(ordered) if resource['path']==path)
                 following=next((resource['path'] for resource in ordered[position+1:] if resource['path'] in documents),None)
                 if following is not None:
                     document=documents[following]
+                    fragment=''
                     warnings.append('目录入口“'+item['title']+'”指向纯图片扉页，已定位到其后的首个文字正文')
             if document is None:raise ValueError('EPUB目录指向未导入的正文资源，拒绝不完整转换')
             if fragment:
