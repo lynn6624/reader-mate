@@ -51,10 +51,11 @@ def epub(ncx=False,broken=None):
     if broken=='entity':files['OEBPS/one.xhtml']='<!DOCTYPE html [<!ENTITY x "secret">]>'+files['OEBPS/one.xhtml']
     if broken=='oversize':files['OEBPS/two.xhtml']='x'*(4*1024*1024+1)
     if broken=='outside':files['OEBPS/nav.xhtml']=files['OEBPS/nav.xhtml'].replace('two.xhtml#two','https://example.com/private')
-    if broken in ('image-cover','image-fragment'):
+    if broken in ('image-cover','image-fragment','image-valid-fragment'):
         files['OEBPS/book.opf']=files['OEBPS/book.opf'].replace('<item id="two"','<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/><item id="two"').replace('<itemref idref="one"/>','<itemref idref="cover"/><itemref idref="one"/>')
-        files['OEBPS/cover.xhtml']='<html><body><img src="cover.jpg"/></body></html>'
-        files['OEBPS/nav.xhtml']=files['OEBPS/nav.xhtml'].replace('one.xhtml#one','cover.xhtml'+('#missing' if broken=='image-fragment' else ''))
+        files['OEBPS/cover.xhtml']='<html><body><h1 id="cover-heading"><img src="cover.jpg"/></h1></body></html>'
+        fragment={'image-fragment':'#missing','image-valid-fragment':'#cover-heading'}.get(broken,'')
+        files['OEBPS/nav.xhtml']=files['OEBPS/nav.xhtml'].replace('one.xhtml#one','cover.xhtml'+fragment)
     stream=io.BytesIO()
     with zipfile.ZipFile(stream,'w',zipfile.ZIP_DEFLATED) as z:
         z.writestr('mimetype','application/epub+zip')
@@ -86,6 +87,7 @@ def unit_tests():
         assert items[1]['parent_id']==items[0]['id'] and validate(items,text)
         for i in items:assert quote(text,i['offset'])==i['quote']
     cover=extract_document(io.BytesIO(epub(broken='image-cover')))
+    assert extract_document(io.BytesIO(epub(broken='image-valid-fragment'))) == cover
     assert cover['items'][1]['offset']==cover['items'][0]['offset']
     assert any('纯图片扉页' in message for message in cover['warnings'])
     for mode in ('missing','fragment','xml','entity','oversize','outside','image-fragment'):
