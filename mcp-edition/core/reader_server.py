@@ -583,14 +583,64 @@ def load_library() -> dict:
     return lib
 
 
-def book_category(entry):
+def shelves(lib):
+    return dict(lib.get("categories", BOOK_CATEGORIES))
+
+
+def shelf_revision(lib):
+    members = sorted((name, b.get("category")) for name, b in lib["books"].items())
+    return hashlib.sha256(json.dumps([list(shelves(lib).items()), members]).encode()).hexdigest()
+
+
+def edit_shelves(lib, data):
+    import unicodedata
+    groups = shelves(lib)
+    key, action = data.get("id"), data.get("action")
+    if action != "create" and (not isinstance(key, str) or key not in groups):
+        raise ValueError("分组不存在")
+    if action in ("create", "rename"):
+        name = data.get("name")
+        if not isinstance(name, str):
+            raise ValueError("请填写分组名")
+        name = unicodedata.normalize("NFKC", name).strip()
+        if not 1 <= len(name) <= 32 or any(unicodedata.category(c).startswith("C") for c in name):
+            raise ValueError("分组名限 1–32 个可见字符")
+        if action == "create":
+            if len(groups) >= 64:
+                raise ValueError("最多支持 64 个分组")
+            key = "g_" + secrets.token_hex(8)
+        if any(k != key and v.casefold() == name.casefold() for k, v in groups.items()):
+            raise ValueError("分组名已存在")
+        groups[key] = name
+    elif action in ("up", "down"):
+        keys = list(groups)
+        i = keys.index(key)
+        j = i + (1 if action == "down" else -1)
+        if not 0 <= j < len(keys):
+            raise ValueError("已经到达边界")
+        keys[i], keys[j] = keys[j], keys[i]
+        groups = {k: groups[k] for k in keys}
+    elif action == "delete":
+        if key == DEFAULT_CATEGORY:
+            raise ValueError("不能删除系统兜底分组")
+        del groups[key]
+        for entry in lib["books"].values():
+            if entry.get("category") == key:
+                assign_book_category(entry, DEFAULT_CATEGORY, author="user")
+    else:
+        raise ValueError("无效分组操作")
+    lib["categories"] = list(groups.items())
+    return key
+
+
+def book_category(entry, ids=CATEGORY_IDS):
     category = entry.get("category")
-    return category if isinstance(category, str) and category in CATEGORY_IDS else DEFAULT_CATEGORY
+    return category if isinstance(category, str) and category in ids else DEFAULT_CATEGORY
 
 
-def assign_book_category(entry, category, *, source="manual", author=""):
+def assign_book_category(entry, category, *, ids=CATEGORY_IDS, source="manual", author=""):
     """Shared metadata writer; automatic suggestions never replace a manual choice."""
-    if not isinstance(category, str) or category not in CATEGORY_IDS or source not in ("manual", "auto", "default"):
+    if not isinstance(category, str) or category not in ids or source not in ("manual", "auto", "default"):
         raise ValueError("所属分类无效")
     if source != "manual" and entry.get("category_source") == "manual":
         return False
@@ -599,7 +649,7 @@ def assign_book_category(entry, category, *, source="manual", author=""):
     return True
 
 
-def book_entry(name, previous=None, text=None):
+def book_entry(name, previous=None, text=None, *, ids=CATEGORY_IDS):
     """Refresh file statistics while retaining category and other book metadata."""
     entry = dict(previous) if isinstance(previous, dict) else {}
     st = os.stat(book_path(name))
@@ -613,7 +663,7 @@ def book_entry(name, previous=None, text=None):
             chars = 0
     entry.update(name=name, title=os.path.splitext(name)[0], bytes=st.st_size,
                  chars=chars or 0, mtime=st.st_mtime,
-                 imported=entry.get("imported") or now_iso(), category=book_category(entry))
+                 imported=entry.get("imported") or now_iso(), category=book_category(entry, ids))
     entry.setdefault("category_source", "default")
     return entry
 
@@ -1184,16 +1234,17 @@ def scan_books() -> dict:
     with _lock:
         lib = load_library()
         cache = lib["books"]
+        ids = shelves(lib)
         out = {}
         if os.path.isdir(BOOKS_DIR):
             for fn in sorted(os.listdir(BOOKS_DIR)):
                 if fn.lower().endswith(".txt") and os.path.isfile(book_path(fn)):
-                    out[fn] = book_entry(fn, cache.get(fn))
+                    out[fn] = book_entry(fn, cache.get(fn), ids=ids)
         if out != cache:
             lib["books"] = out
             lib["updated"] = now_iso()
             dump_json(LIBRARY_FILE, lib)
-        return out
+        return lib
 
 
 def write_progress_md(pr: dict, lib: dict):
@@ -1630,15 +1681,17 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
 
     def _api_books(self):
         category = (self._query().get("category") or [""])[0]
-        if category and category not in CATEGORY_IDS:
-            return self._err("所属分类无效")
         progress_scope = (self._query().get("progress_scope") or [""])[0]
         if progress_scope not in ("", "self"):
             return self._err("progress_scope 不合法")
         viewer = resolve_who(None, self._who_token()) if progress_scope else None
         if progress_scope and not viewer:
             return self._err("身份令牌不对", 403)
-        lib = scan_books()
+        snapshot = scan_books()
+        groups = shelves(snapshot)
+        if category and category not in groups:
+            return self._err("所属分类无效")
+        lib = snapshot["books"]
         pr = load_progress()
         books = []
         for name, b in lib.items():
@@ -1676,13 +1729,13 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
         books.reverse()
         categories = [{"id": key, "name": label,
                        "count": sum(b["category"] == key for b in lib.values())}
-                      for key, label in BOOK_CATEGORIES]
+                      for key, label in groups.items()]
         can_manage = not self._kindle_cookie_only() and (
             not CLOUD or resolve_who(None, self._who_token()) == "user")
         return self._json({"ok": True, "books": books, "categories": categories,
                            "can_manage": can_manage, "total": len(lib), "dir": BOOKS_DIR,
                            **({"viewer_id":viewer, "progress_scope":"self", "time_zone":TIME_ZONE} if progress_scope else {}),
-                           "updated": load_library().get("updated")})
+                           "updated": snapshot.get("updated"), "shelf_revision": shelf_revision(snapshot)})
 
     def _api_resume_reading_progress(self):
         """MCP cross-book lookup in the existing authenticated shared bookshelf."""
@@ -1703,7 +1756,9 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
             record = by_who.get(target)
             if isinstance(record, dict) and 'offset' in record:
                 candidates.append((time_key(record.get('updated')), name, record))
-        library = (load_library().get('books') or {})
+        snapshot = load_library()
+        ids = shelves(snapshot)
+        library = snapshot['books']
         entries = []
         for _, name, record in sorted(candidates, key=lambda item:(item[0],item[1]), reverse=True):
             path = book_path(name)
@@ -1716,7 +1771,7 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
                 continue
             metadata = library.get(name) or {}
             entries.append(dict(entry, name=name, title=metadata.get('title') or name,
-                                category=metadata.get('category') if metadata.get('category') in CATEGORY_IDS else DEFAULT_CATEGORY))
+                                category=book_category(metadata, ids)))
             if len(entries) == maximum:
                 break
         return self._json({"ok":True, "mode":"cross_book", "viewer_id":viewer,
@@ -2164,8 +2219,8 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
                 return self._api_kindle_pairing()
             if path == "/api/import":
                 return self._api_import()
-            if path == "/api/books/category":
-                return self._api_book_category()
+            if path in ("/api/books/category", "/api/books/groups"):
+                return self._api_book_category(path.endswith("/groups"))
             if path in ("/api/proposals/edit", "/api/proposals/chapter", "/api/proposals/review", "/api/proposals/preview"):
                 return self._api_proposals()
             if path in ("/api/draft", "/api/draft/navigation", "/api/draft/start", "/api/draft/edit", "/api/draft/chapter", "/api/chapter"):
@@ -2239,7 +2294,7 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=True)
         supplied = params.get("category")
         category = supplied[0] if supplied else DEFAULT_CATEGORY
-        if category not in CATEGORY_IDS or (supplied and len(supplied) != 1):
+        if category not in shelves(load_library()) or (supplied and len(supplied) != 1):
             return self._err("请选择有效的所属分类")
         try:
             if filename.lower().endswith('.epub') and int(self.headers.get('Content-Length') or 0)>12*1024*1024:
@@ -2253,6 +2308,10 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
         with _lock:
             if os.path.exists(book_path(name)):
                 return self._err("书库已有同名书籍；请改名后再上传，避免覆盖现有阅读记录", 409)
+            lib = load_library()
+            ids = shelves(lib)
+            if category not in ids:
+                return self._err("分组已删除，请重新选择", 409)
             atomic_write(book_path(name), text)
             navigation_path = None
             created_navigation = False
@@ -2267,9 +2326,8 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
                         revision=1,source='epub',items=items,updated=now_iso(),warnings=navigation['warnings'])
                     dump_json(str(navigation_path),value)
                     created_navigation = True
-                lib = load_library()
-                entry = book_entry(name, text=text)
-                assign_book_category(entry, category, source="manual" if supplied else "default",
+                entry = book_entry(name, text=text, ids=ids)
+                assign_book_category(entry, category, ids=ids, source="manual" if supplied else "default",
                                      author=resolve_who(None, self._who_token()) if CLOUD else "user")
                 lib["books"][name] = entry
                 lib["updated"] = now_iso()
@@ -2287,7 +2345,7 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
                            "warnings": navigation['warnings'] if navigation else [],
                            "category": category, "overwrote": False})
 
-    def _api_book_category(self):
+    def _api_book_category(self, manage=False):
         if self._kindle_cookie_only():
             return self._err("Kindle 设备不能调整分类", 403)
         who = resolve_who(None, self._who_token()) if CLOUD else "user"
@@ -2295,26 +2353,48 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
             return self._err("调整分类仅限主人", 403)
         try:
             data = json.loads(self._body().decode("utf-8"))
-            if not isinstance(data, dict) or data.get("category") not in CATEGORY_IDS:
-                raise ValueError("所属分类无效")
-            raw_name = data.get("name")
-            if not isinstance(raw_name, str) or safe_name(raw_name) != raw_name:
-                raise ValueError("书名无效")
+            if not isinstance(data, dict):
+                raise ValueError("请求格式无效")
         except (ValueError, TypeError):
-            return self._err("请提交有效的书名和所属分类")
+            return self._err("请提交有效的分组信息")
         with _lock:
-            if not os.path.isfile(book_path(raw_name)):
-                return self._err("书库里没有这本书", 404)
             lib = load_library()
-            entry = book_entry(raw_name, lib["books"].get(raw_name))
-            assign_book_category(entry, data["category"], author=who)
-            lib["books"][raw_name] = entry
+            groups = shelves(lib)
+            if (manage or "names" in data or "shelf_revision" in data) and data.get("shelf_revision") != shelf_revision(lib):
+                return self._err("书架已变化，请刷新后再操作", 409)
+            if manage:
+                try:
+                    key = edit_shelves(lib, data)
+                except ValueError as exc:
+                    return self._err(str(exc))
+                result = {"id": key, "action": data["action"]}
+            else:
+                key = data.get("category")
+                names = data.get("names", [data.get("name")])
+                if not isinstance(key, str) or key not in groups:
+                    return self._err("所属分类无效")
+                if not isinstance(names, list) or not names or any(
+                        not isinstance(n, str) or not n or safe_name(n) != n or not n.lower().endswith(".txt")
+                        for n in names):
+                    return self._err("书名无效")
+                if len(set(names)) != len(names):
+                    return self._err("书名重复")
+                if not all(os.path.isfile(book_path(n)) for n in names):
+                    return self._err("书库里没有这本书", 404)
+                for name in names:
+                    entry = lib["books"].get(name)
+                    if entry is None:
+                        entry = lib["books"][name] = book_entry(name, ids=groups)
+                    assign_book_category(entry, key, author=who, ids=groups)
+                result = {"category": key, "category_source": "manual", "count": len(names)}
+                if len(names) == 1:
+                    result["name"] = names[0]
             lib["updated"] = now_iso()
             dump_json(LIBRARY_FILE, lib)
         audit(who, _audit_token_hint(self._who_token()), self._client_ip(),
-              "POST /api/books/category", raw_name, extra=data["category"])
-        return self._json({"ok": True, "name": raw_name, "category": entry["category"],
-                           "category_source": "manual"})
+              "POST /api/books/groups" if manage else "POST /api/books/category",
+              result.get("name", ""), extra=str(result))
+        return self._json({"ok": True, **result})
 
     def _api_delete(self):
         if self._kindle_cookie_only():

@@ -14,7 +14,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = pathlib.Path(__file__).parent
 CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
-BOOK = "第一章\n你好😀一起读书。\n第二段。"
+BOOK = "第一章\n你好😀一起读书。\n" + "后续测试段落。\n" * 40 + "第二段。\n" + "尾段。\n" * 40
 
 
 def free_port():
@@ -135,18 +135,21 @@ with tempfile.TemporaryDirectory() as directory:
                     .some(m => m.textContent.includes('读') && m.dataset.hlIds.split(' ').length === 2)""")
                 assert len(request("/api/notes?name=test.txt")["highlights"]) == 5
                 page.wait_for_timeout(1500)  # let an earlier normal scroll save settle
+                page.reload()
+                page.wait_for_function("state.book && state.segs.length > 40 && !saveInFlight")
                 before = request("/api/reading-progress?name=test.txt")
                 page.evaluate("jumpTo(state.book.text.indexOf('第二段'), '第二段')")
                 assert page.locator("#btnKeepPosition").is_visible()
                 page.wait_for_timeout(1500)
                 after = request("/api/reading-progress?name=test.txt")
                 assert after['progress'] == before['progress'], (before, after)
-                page.locator("#btnKeepPosition").tap()
-                page.wait_for_function("""(rev) => state.book.progress.revision > rev
-                    && state.book.progress.offset === state.segs[state.currentSeg].start""",
-                    arg=before['revision'])
+                target = page.evaluate("payload().offset")
+                with page.expect_response("**/api/progress", timeout=8000) as saving:
+                    page.locator("#btnKeepPosition").click()
+                response = saving.value
+                assert response.ok, response.text()
                 saved = request("/api/reading-progress?name=test.txt")['progress']
-                assert saved['offset'] == page.evaluate("state.segs[state.currentSeg].start")
+                assert saved['revision'] > before['revision'] and saved['offset'] == target, (saved, target)
                 page.locator("#btnLib").tap()
                 page.locator("#libTabs [data-tab=overview]").tap()
                 page.wait_for_function("document.querySelectorAll('#overviewList .progressItem').length === 4")
@@ -163,7 +166,7 @@ with tempfile.TemporaryDirectory() as directory:
                 else:
                     assert page.locator("#kindlePairing").count() == 0
                 page.locator("#libTabs [data-tab=lib]").tap()
-                assert page.locator(".shelf-group").count() == 6
+                assert page.locator(".shelf-group").count() == 7
                 assert page.locator('.shelf-group[data-category=nonfiction] summary b').inner_text() == '随笔与纪实'
                 assert page.locator('.shelf-group[data-category=humanities] summary b').inner_text() == '人文社科'
                 assert page.locator(".shelf-group[open]").count() == 0
@@ -174,7 +177,7 @@ with tempfile.TemporaryDirectory() as directory:
                 assert page.locator(".shelf-group[open]").count() == 2
                 assert literature.locator(".hint").inner_text() == "暂无书籍"
                 page.reload()
-                page.wait_for_function("document.querySelectorAll('.shelf-group').length === 6")
+                page.wait_for_function("document.querySelectorAll('.shelf-group').length === 7")
                 page.locator("#btnLib").tap()
                 assert page.locator(".shelf-group[open]").count() == 2
                 page.locator("#libQuery").fill("test")
@@ -210,6 +213,25 @@ with tempfile.TemporaryDirectory() as directory:
                 if artifact:
                     pathlib.Path(artifact).mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(pathlib.Path(artifact) / 'bookshelf-mobile.png'))
+                page.locator("#shelfManage").tap()
+                page.once("dialog", lambda d: d.accept("我的书架"))
+                page.locator("#newGroup").tap()
+                page.locator('[aria-label="上移我的书架"]').wait_for()
+                page.locator("#batchMode").tap()
+                page.locator("#libQuery").fill("ui-")
+                page.locator(".pickGroup:visible").first.tap()
+                page.locator(".pickBook:visible").last.tap()
+                page.locator("#moveTarget").select_option(label="我的书架")
+                assert page.evaluate("document.querySelector('#shelfActions').scrollWidth <= document.querySelector('#shelfActions').clientWidth")
+                assert page.locator("#moveBooks").inner_text() == "移动 (2)"
+                page.once("dialog", lambda d: d.accept())
+                page.locator("#moveBooks").tap()
+                page.wait_for_function("document.querySelectorAll('[data-category^=g_] .book').length === 2")
+                page.locator("#batchMode").tap()
+                page.once("dialog", lambda d: d.accept())
+                page.locator('[aria-label="删除我的书架"]').tap()
+                page.wait_for_function("document.querySelectorAll('[data-category=uncategorized] .book').length === 3")
+                assert request('/api/reading-progress?name=test.txt')['progress'] == saved
                 context.close()
                 desktop = browser.new_context(viewport={"width": 1280, "height": 820})
                 desktop_page = desktop.new_page()
@@ -234,9 +256,10 @@ with tempfile.TemporaryDirectory() as directory:
                 desktop_page.locator('#btnLib').click()
                 assert not desktop_page.locator('#importTrigger').is_visible()
                 assert desktop_page.locator('#libList .book-category').count() == 0
-                assert desktop_page.locator('.shelf-group').count() == 6
+                assert not desktop_page.locator('#shelfManage').is_visible()
+                assert desktop_page.locator('.shelf-group').count() == 7
                 desktop_page.locator('#libQuery').fill('ui-novel')
-                assert desktop_page.locator('.shelf-group[data-category=literature] .book').is_visible()
+                assert desktop_page.locator('.shelf-group[data-category=uncategorized] .book:visible').inner_text().startswith('ui-novel')
                 desktop.close()
             finally:
                 browser.close()

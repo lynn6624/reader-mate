@@ -345,7 +345,20 @@
   #libTabs .t.on{background:var(--bg); color:var(--accent); border:1px solid var(--line)}
   #libTabs .t:hover{color:var(--accent)}
   #libSearchRow{display:flex; align-items:center; gap:8px; width:100%; padding-top:8px}
-  #libQuery{
+  #shelfActions [hidden],#shelfManage[hidden], #shelfActions[hidden], #groupEditor[hidden], .pickBook, .pickGroup,
+  .batch .book-category, .batch .book .del {display:none}
+  #shelfActions,.groupRow{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding-top:6px;width:100%}
+  #shelfActions .btn,.groupRow .btn,#shelfManage{padding:6px 8px;min-height:36px}
+  #moveTarget{flex:1;min-width:70px;width:0}
+  #groupEditor{margin-bottom:12px}
+  .groupRow{padding-bottom:6px;border-bottom:1px solid var(--line)}
+  .groupRow b{flex:1;font-size:13px;overflow-wrap:anywhere}
+  .batch .pickBook,.batch .pickGroup{display:flex;align-items:center;gap:6px;min-height:36px;font-size:13px;color:var(--accent)}
+  .batch input[type=checkbox]{width:18px;height:18px}
+  .shelf-group summary b{overflow-wrap:anywhere}
+  .book-category select{min-width:0;flex:1}
+  .groupRow button:disabled,#moveBooks:disabled{opacity:.45}
+  #libQuery{min-width:0;
     flex:1; min-width:0; padding:8px 10px; border:1px solid var(--line); border-radius:8px;
     background:var(--bg); color:var(--fg); font:13px system-ui,"Microsoft YaHei",sans-serif; outline:none;
   }
@@ -576,6 +589,13 @@
     <div id="libSearchRow">
       <input id="libQuery" type="search" placeholder="搜索书名或文件名…" autocomplete="off" aria-label="搜索书库">
       <span id="libCount" aria-live="polite"></span>
+      <button class="btn" id="shelfManage" hidden>管理</button>
+    </div>
+    <div id="shelfActions" hidden>
+      <button class="btn" id="newGroup">＋ 分组</button>
+      <button class="btn" id="batchMode">批量移动</button>
+      <select class="btn" id="moveTarget" aria-label="目标分组" hidden></select>
+      <button class="btn primary" id="moveBooks" hidden>移动</button>
     </div>
   </header>
   <div class="body" id="libList"></div>
@@ -1707,6 +1727,93 @@ try {
   if (Array.isArray(saved)) shelfExpanded = new Set(saved.filter(x => typeof x === "string"));
 } catch (e) {}
 let libraryCategories = [];
+let shelfMode = "", shelfRevision = "", shelfBusy = false;
+function setShelfMode(mode){
+  shelfMode = canManageLibrary ? mode : "";
+  const batch = shelfMode === "batch";
+  $("#shelfManage").textContent = shelfMode ? "完成" : "管理";
+  $("#shelfActions").hidden = !shelfMode;
+  $("#batchMode").textContent = batch ? "管理分组" : "批量移动";
+  $("#newGroup").hidden = batch;
+  $("#moveTarget").hidden = $("#moveBooks").hidden = !batch;
+  $("#moveTarget").innerHTML = '<option value="">移至…</option>' + categoryOptions("", false);
+  $("#libList").classList.toggle("batch", batch);
+  if ($("#groupEditor")) $("#groupEditor").hidden = shelfMode !== "groups";
+  for (const box of $("#libList").querySelectorAll("input[type=checkbox]")) box.checked = false;
+  updateSelection();
+}
+function updateSelection(){
+  const n = $("#libList").querySelectorAll(".pickBook input:checked").length;
+  $("#moveBooks").textContent = "移动 (" + n + ")";
+  $("#moveBooks").disabled = !n || !validCategory($("#moveTarget").value);
+  for (const group of $("#libList").querySelectorAll(".shelf-group")){
+    const all = group.querySelector(".pickGroup input");
+    if (!all) continue;
+    const boxes = visibleBoxes(group);
+    const selected = boxes.filter(b => b.checked).length;
+    all.checked = !!selected && selected === boxes.length;
+    all.indeterminate = !!selected && selected < boxes.length;
+  }
+}
+function visibleBoxes(group){
+  return [...group.querySelectorAll(".pickBook input")].filter(b => b.closest(".book").style.display !== "none");
+}
+async function saveShelf(path, data, message){
+  if (shelfBusy) return;
+  shelfBusy = true;
+  try {
+    const response = await fetchAuth("/api/books/" + path, {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...data, shelf_revision:shelfRevision})});
+    const result = await response.json();
+    if (response.status === 409) await loadBooks(await fetchWhoProgress());
+    if (!response.ok || !result.ok) throw new Error(result.error || "操作失败");
+    if (data.category) shelfExpanded.add(data.category);
+    await loadBooks(await fetchWhoProgress());
+    toast(message);
+  } catch(e){ toast(e.message || "请刷新书架核对结果"); }
+  finally { shelfBusy = false; }
+}
+function changeGroup(action, c){
+  const data = {action, id:c?.id};
+  if (action === "create" || action === "rename"){
+    data.name = prompt("分组名称（最多 32 个字符）", c?.name || "")?.trim();
+    if (!data.name || data.name === c?.name) return;
+  }
+  if (action === "delete" && !confirm("删除「" + c.name + "」？其中 " + c.count + " 本书将移至「" +
+      libraryCategories.find(x => x.id === "uncategorized").name + "」，保留书籍和阅读记录。")) return;
+  saveShelf("groups", data, "分组已更新");
+}
+function renderGroupEditor(list){
+  const editor = document.createElement("div");
+  editor.id = "groupEditor";
+  libraryCategories.forEach((c,i) => {
+    const row = document.createElement("div");
+    row.className = "groupRow";
+    row.innerHTML = "<b>" + esc(c.name) + " · " + c.count + "</b>";
+    for (const [action,label,disabled] of [["up","↑",!i],["down","↓",i===libraryCategories.length-1],
+        ["rename","改名",false],["delete","删除",c.id==="uncategorized"]]){
+      const btn = document.createElement("button");
+      btn.className = "btn";
+      btn.textContent = label;
+      btn.disabled = disabled;
+      btn.setAttribute("aria-label", ({up:"上移",down:"下移"}[action] || label) + c.name);
+      btn.onclick = () => changeGroup(action,c);
+      row.appendChild(btn);
+    }
+    editor.appendChild(row);
+  });
+  list.appendChild(editor);
+}
+$("#shelfManage").onclick = () => setShelfMode(shelfMode ? "" : "groups");
+$("#newGroup").onclick = () => changeGroup("create");
+$("#batchMode").onclick = () => setShelfMode(shelfMode === "batch" ? "groups" : "batch");
+$("#moveTarget").onchange = updateSelection;
+$("#moveBooks").onclick = () => {
+  const names = [...$("#libList").querySelectorAll(".pickBook input:checked")].map(b => b.value);
+  const target = libraryCategories.find(c => c.id === $("#moveTarget").value);
+  if (names.length && target && confirm("将选中的 " + names.length + " 本书移至「" + target.name + "」？"))
+    saveShelf("category", {names,category:target.id}, "已移动 " + names.length + " 本书");
+};
 let canManageLibrary = false;
 function libraryQuery(){
   return ($("#libQuery").value || "").trim().normalize("NFKC").toLocaleLowerCase();
@@ -1754,7 +1861,8 @@ async function loadBooks(whoProgress){
   if (!r.ok || !j.ok) throw new Error(j.error || "书库读取失败");
   libraryCategories = j.categories || [];
   canManageLibrary = !!j.can_manage;
-  $("#importTrigger").hidden = !canManageLibrary;
+  shelfRevision = j.shelf_revision;
+  $("#shelfManage").hidden = $("#importTrigger").hidden = !canManageLibrary;
   state.booksDir = j.dir || "";
   // 把该身份的进度叠到每本书上（覆盖后端的 user 兜底）
   const books = (j.books || []).map(b => {
@@ -1771,6 +1879,7 @@ async function loadBooks(whoProgress){
   });
   const list = $("#libList");
   list.innerHTML = "";
+  if (canManageLibrary) renderGroupEditor(list);
   const shelves = new Map();
   for (const category of libraryCategories){
     const group = document.createElement("details");
@@ -1788,6 +1897,16 @@ async function loadBooks(whoProgress){
       }
     });
     list.appendChild(group);
+    if (canManageLibrary && count){
+      const label = document.createElement("label");
+      label.className = "pickGroup";
+      label.innerHTML = '<input type="checkbox">全选本组显示的书';
+      label.firstChild.onchange = e => {
+        for (const b of visibleBoxes(group)) b.checked = e.target.checked;
+        updateSelection();
+      };
+      group.insertBefore(label, group.querySelector(".shelf-books"));
+    }
     shelves.set(category.id, group.querySelector(".shelf-books"));
   }
   for (const b of books){
@@ -1805,6 +1924,7 @@ async function loadBooks(whoProgress){
         '》的分类">' + categoryOptions(b.category, false) + '</select></label>' : '');
     d.addEventListener("click", e => {
       if (e.target.closest("button,select,label,option")) return;
+      if (shelfMode === "batch"){ d.querySelector(".pickBook input").click(); return; }
       openBook(b.name);
     });
     const del = d.querySelector(".del");
@@ -1819,6 +1939,14 @@ async function loadBooks(whoProgress){
       const wp = await fetchWhoProgress();
       loadBooks(wp);
     });
+    if (canManageLibrary){
+      const label = document.createElement("label");
+      label.className = "pickBook";
+      label.innerHTML = '<input type="checkbox">选择';
+      label.firstChild.value = b.name;
+      label.firstChild.onchange = updateSelection;
+      d.prepend(label);
+    }
     const categorySelect = d.querySelector(".book-category select");
     if (categorySelect) categorySelect.addEventListener("change", async () => {
       if (!validCategory(categorySelect.value)) return;
@@ -1839,6 +1967,7 @@ async function loadBooks(whoProgress){
     if (!body.childElementCount) body.innerHTML = '<div class="hint">暂无书籍</div>';
   }
   applyLibrarySearch();
+  setShelfMode(shelfMode);
   renderLibFooter();   // 顺带刷新底部身份显示
   return books;
 }
@@ -2287,7 +2416,7 @@ $("#btnReload").addEventListener("click", async () => {
   const wp = await fetchWhoProgress();
   loadBooks(wp).then(() => toast("书库已刷新"));
 });
-$("#libQuery").addEventListener("input", applyLibrarySearch);
+$("#libQuery").addEventListener("input", () => { applyLibrarySearch(); updateSelection(); });
 $("#btnWhoSwitch").addEventListener("click", switchWhoFromForm);
 $("#whoInput").addEventListener("keydown", e => {
   if (e.key === "Enter"){ e.preventDefault(); switchWhoFromForm(); }
@@ -3015,6 +3144,7 @@ function switchLibTab(tab){
   $("#libTabs").querySelectorAll(".t").forEach(b => {
     b.classList.toggle("on", b.dataset.tab === tab);
   });
+  if (tab !== "lib" && shelfMode) setShelfMode("");
   $("#libSearchRow").style.display = tab === "lib" ? "" : "none";
   $("#libList").style.display = tab === "lib" ? "" : "none";
   $("#idxList").style.display = tab === "idx" ? "" : "none";
