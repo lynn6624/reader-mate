@@ -103,8 +103,26 @@ async def run():
                             listing = await call('list_books', {})
                             assert len(listing['books']) == 2 and len(listing['categories']) == 7
                             list_schema = next(t.inputSchema for t in tools.tools if t.name == 'list_books')
-                            assert 'humanities' in list_schema['properties']['category']['enum']
-                            assert 'relay' in list_schema['properties']['category']['enum']
+                            for tool in tools.tools:
+                                for prop in tool.inputSchema.get('properties', {}).values():
+                                    assert '' not in prop.get('enum', []), tool.name
+                            assert 'category' not in list_schema.get('required', [])
+                            assert await call('list_books', {'category': 'all'}) == listing
+                            assert await call('list_books', {'category': ''}) == listing
+                            assert 'enum' not in list_schema['properties']['category']
+                            if create:  # Only mutate shelves before the concurrent read checks.
+                                async with httpx.AsyncClient(trust_env=False) as owner:
+                                    url = f'http://127.0.0.1:{hp}/api/books'
+                                    headers_owner = {'X-Who-Token':'test-user'}
+                                    async def group(action, **kwargs):
+                                        rev = (await owner.get(url,headers=headers_owner)).json()['shelf_revision']
+                                        response = await owner.post(url+'/groups',headers=headers_owner,
+                                            json=dict(action=action,shelf_revision=rev,**kwargs))
+                                        response.raise_for_status()
+                                        return response.json()
+                                    key = (await group('create', name='临时'))['id']
+                                    assert (await call('list_books', {'category':key}))['books'] == []
+                                    await group('delete', id=key)
                             relay = await call('list_books', {'category':'relay'})
                             assert relay['books'] == [] and any(c['id']=='relay' and c['name']=='接龙' for c in relay['categories'])
                             filtered = await call('list_books', {'category':'humanities'})

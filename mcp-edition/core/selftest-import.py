@@ -115,7 +115,7 @@ def main():
             assert categorize("missing.txt", "nonfiction")[0] == 404
             assert categorize("a.txt", "nonfiction")[0] == 200
             listing = call("/api/books")[1]
-            assert listing["can_manage"] and len(listing["categories"]) == 6
+            assert listing["can_manage"] and len(listing["categories"]) == 7
             labels = {c['id']: c['name'] for c in listing['categories']}
             assert labels['nonfiction'] == '随笔与纪实' and labels['humanities'] == '人文社科'
             assert next(b for b in listing['books'] if b['name'] == 'a.txt')['category'] == 'nonfiction'
@@ -140,6 +140,31 @@ def main():
             before = {file:(base / file).read_bytes() for file in
                       ("书库/a.txt", "data/progress.json", "data/notes.json")}
             assert categorize("a.txt", "science-tools")[0] == 200
+            def change(action, token="test-owner", **args):
+                args.setdefault("shelf_revision", call("/api/books")[1]["shelf_revision"])
+                path = "category" if action == "move" else "groups"
+                return call("/api/books/" + path, token, json.dumps(dict(action=action, **args)).encode())
+
+            assert change("create", "test-reader", name="x")[0] == 403
+            assert change("create", name="  ")[0] == 400
+            stale = call("/api/books")[1]["shelf_revision"]
+            key = change("create", name="试读")[1]["id"]
+            assert change("create", name="试读")[0] == 400
+            assert change("rename", id=key, name="新书")[0] == 200
+            assert change("up", id=key)[0] == 200
+            assert call("/api/books")[1]["categories"][-2]["name"] == "新书"
+            assert change("down", id=key)[0] == 200
+            assert upload("new.txt", b"text", category=key)[0] == 200
+            assert change("move", names=["a.txt","missing.txt"], category=key)[0] == 404
+            assert change("move", "test-reader", names=["a.txt"], category=key)[0] == 403
+            assert len(call("/api/books?category="+key)[1]["books"]) == 1
+            assert change("move", names=["a.txt","novel.txt"], category=key)[1]["count"] == 2
+            assert len(call("/api/books?category="+key)[1]["books"]) == 3
+            assert change("delete", id=key, shelf_revision=stale)[0] == 409
+            assert change("delete", id="uncategorized")[0] == 400
+            assert change("delete", id=key)[0] == 200
+            assert len(call("/api/books?category=uncategorized")[1]["books"]) == 3
+            assert upload("obsolete.txt", b"text", category=key)[0] == 400
             for file, raw in before.items():
                 assert (base / file).read_bytes() == raw
             # A direct filesystem import defaults to pending; re-scan retains metadata.

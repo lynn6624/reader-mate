@@ -107,7 +107,7 @@ def _legacy_empty_filter(value: object) -> object:
 
 
 CategoryFilter = Annotated[
-    Literal["all", "literature", "web-fiction", "nonfiction", "science-tools", "humanities", "relay", "uncategorized"],
+    str,
     BeforeValidator(_legacy_empty_filter),
 ]
 ProposalStatusFilter = Annotated[
@@ -118,7 +118,7 @@ ProposalStatusFilter = Annotated[
 
 @mcp.tool()
 async def list_books(ctx: Context, category: CategoryFilter = "all") -> dict:
-    """List shared books and seven categories/counts. Omit category or use 'all' for every category.
+    """List shared books and current categories/counts. Use an id returned by list_books({}) to filter. Omit category or use 'all' for every category.
 
     Call get_calling_guide first if the workflow is unfamiliar. Category IDs never change book names/positions.
     Progress belongs to authenticated viewer_id (scope=self); unverified/missing saves use null, never another reader.
