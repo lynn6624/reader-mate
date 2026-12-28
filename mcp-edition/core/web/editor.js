@@ -9,7 +9,11 @@ function refreshDraftControls(){
   if(active)$('#draftBanner').firstChild.textContent='草稿预览 · 已保存第 '+state.book.draft_revision+' 版 · '+state.book.edit_count+' 次文字编辑 · '+(state.book.chapter_issues||[]).length+' 项章节待核对 ';
   if(active)document.body.style.setProperty('--draft-banner-h',$('#draftBanner').offsetHeight+'px');
   $('#btnKeepPosition').hidden=active || !state.temporaryView;
-  if(typeof refreshPublicationControls==='function')refreshPublicationControls();
+  if(typeof refreshPublicationControls==='function'){
+    refreshPublicationControls();
+    if (!active || (publicationChapterBinding && publicationChapterBinding.name !== state.book.name))
+      publicationClearBinding();
+  }
   $('#btnSearch').disabled=active;
   for(const id of ['btnTts','btnTtsPlay','btnTtsResume'])$('#'+id).disabled=active;
 }
@@ -106,8 +110,14 @@ async function openChapterEditor(selection,item=null){
   if(!canManageLibrary || !state.book)return;
   const book=state.book,table=await chapterTable(book);
   const info=selection || {start:item.offset,end:item.offset+item.quote.length,text:item.quote};
-  const existing=item || table.items.find(row=>row.offset===info.start);
-  chapterEditor={book,table,info:{...info},id:existing?.id||null};
+  const binding = book.isDraft && selection && typeof publicationChapterBinding !== 'undefined' &&
+    publicationChapterBinding?.name === book.name ? publicationChapterBinding : null;
+  if (binding && table.revision !== binding.revision) throw Error('草稿已变化，请返回发布校验后重新选择章节。');
+  const pending = binding && table.chapter_issues?.find(row=>row.item.id===binding.issue.chapter_id);
+  const existing = binding ? (pending?.item || table.items.find(row=>row.id===binding.issue.chapter_id)) :
+    item || table.items.find(row=>row.offset===info.start);
+  if (binding && !existing) throw Error('目录项已变化，请重新校验。');
+  chapterEditor={book,table,info:{...info},id:existing?.id||null,binding,pendingId:pending?.item.id};
   $('#chapterTitle').value=existing?.title||info.text.trim().slice(0,160);
   const parent=$('#chapterParent');parent.replaceChildren(new Option('顶层章节',''));
   for(const row of table.items)if(row.id!==existing?.id)parent.add(new Option(row.title,row.id));
@@ -115,9 +125,10 @@ async function openChapterEditor(selection,item=null){
   const resolve=$('#chapterResolve');resolve.replaceChildren(new Option('新建目录项',''));
   for(const issue of table.chapter_issues||[])resolve.add(new Option(issue.item.title,issue.item.id));
   // Select and its preceding label are separate nodes; keep the dialog visible.
-  resolve.hidden=!book.isDraft || !(table.chapter_issues||[]).length;
+  resolve.hidden=!!binding || !book.isDraft || !(table.chapter_issues||[]).length;
   resolve.previousElementSibling.hidden=resolve.hidden;
-  $('#chapterStatus').textContent=book.isDraft?'保存到草稿目录。':'保存正式版目录元数据；正文和进度不变。';
+  $('#chapterDialogTitle').textContent=binding ? '重新绑定「'+existing.title+'」' : '设置章节';
+  $('#chapterStatus').textContent=binding ? '新定位原文 · '+info.text.slice(0,160) : book.isDraft?'保存到草稿目录。':'保存正式版目录元数据；正文和进度不变。';
   $('#chapterSave').disabled=false;$('#chapterDialog').hidden=false;$('#chapterTitle').focus();
 }
 $('#chapterClose').onclick=()=>{chapterEditor=null;$('#chapterDialog').hidden=true;};
@@ -126,12 +137,13 @@ $('#chapterSave').onclick=async()=>{
   $('#chapterSave').disabled=true;
   const data={name:edit.book.name,book_revision:edit.book.book_revision,base_revision:edit.book.book_revision,
     expected_revision:edit.table.revision,action:'upsert',id:edit.id,start:edit.info.start,end:edit.info.end,quote:edit.info.text,
-    title:$('#chapterTitle').value,parent_id:$('#chapterParent').value||null,resolve_issue_id:$('#chapterResolve').value||null};
+    title:$('#chapterTitle').value,parent_id:$('#chapterParent').value||null,resolve_issue_id:edit.binding ? edit.pendingId || null : $('#chapterResolve').value||null};
   try{
     const j=await editorRequest(edit.book.isDraft?'/api/draft/chapter':'/api/chapter',data);
     if(state.book!==edit.book)return;
     if(edit.book.isDraft)applyDraftView(j);
     chapterEditor=null;$('#chapterDialog').hidden=true;window.getSelection().removeAllRanges();
+    if(edit.binding) { await publicationRecheck(edit.binding.choices); return; }
     if(navigationOpen)await tocPage(true);toast('章节已保存');
   }catch(e){$('#chapterStatus').textContent=e.message;}finally{$('#chapterSave').disabled=false;}
 };

@@ -2272,8 +2272,10 @@ class Handler(KindleMixin, BaseHTTPRequestHandler):
                 data=json.loads(self._body().decode('utf-8'))
                 if not isinstance(data,dict):return self._err('发布请求必须为对象',400)
                 name=data.get('name')
-                if route=='preview':result=controller.preview(name)
-                elif route=='commit':result=controller.commit(name,data.get('preview_digest'),data.get('request_id'))
+                if route=='preview':result=controller.preview(name,data.get('progress_resolutions'))
+                elif route=='resolve-issue':result=controller.resolve_issue(name,data.get('preview_digest'),
+                    data.get('issue_id'),data.get('action'),data.get('progress_resolutions'))
+                elif route=='commit':result=controller.commit(name,data.get('preview_digest'),data.get('request_id'),data.get('progress_resolutions'))
                 elif route=='rollback-preview':result=controller.rollback_preview(name,data.get('publication_id'))
                 elif route=='rollback':result=controller.rollback(name,data.get('publication_id'),data.get('preview_digest'),data.get('request_id'))
                 elif route=='cleanup-preview':result=controller.cleanup_preview(name,data.get('publication_ids'))

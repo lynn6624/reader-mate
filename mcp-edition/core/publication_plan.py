@@ -137,53 +137,148 @@ def _verify_progress(record, text, revision, locate, record_id):
     return offset, position, saved_revision
 
 
+def _nearby_offset(mapping, offset, total, operations=None):
+    """Project an affected position to the nearest edit edge in the final text."""
+    for operation in mapping.operations if operations is None else operations:
+        start, end = operation.start, operation.end
+        after = operation.after_units
+        if offset >= end:
+            offset += after - (end - start)
+        elif offset >= start:
+            offset = start if offset - start < end - offset else start + after
+    if offset == total:
+        offset -= drafts.units(mapping.target_text[-1:])
+    return offset
+
+
+def _map_progress_point(mapping, offset, old_position, field, ident, record, summary,
+                        resolutions, used, changes, issues, locate):
+    kind = '朗读进度' if field == 'tts_offset' else '阅读进度'
+    rid = 'progress:' + ident + (':tts' if field == 'tts_offset' else '')
+    result = kernel.map_point(mapping, offset, _minimal_quote(mapping.source_text, old_position), record_id=rid)
+    if result['ok']:
+        return result['target']['offset']
+
+    operation = next((op for op in mapping.operations if op.id == result['issues'][0]['operation_id']), None)
+    issue = dict(result['issues'][0], reader_id=ident, position_kind=kind, old_offset=offset,
+                 original_text=_anchor(mapping.source_text, old_position).strip(), **_edit_detail(operation))
+    if issue['code'] != 'point_overlap' or not mapping.target_text or resolutions is None:
+        issues.append(issue)
+        return None
+    proposed = _nearby_offset(mapping, offset, summary['target_units'])
+    context = _position(mapping.target_text, proposed, locate, rid)
+    ticket = hashlib.sha256(json.dumps(
+        [summary['name'], summary['source_revision'], summary['target_revision'], ident, field, record, proposed],
+        sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+    options = [dict(action='nearby', offset=proposed, excerpt=_anchor(mapping.target_text, context).strip())]
+    if field == 'offset' and offset == 0 and _integer(record.get('tts_offset', 0)) == 0:
+        start = _position(mapping.target_text, 0, locate, rid)
+        options.append(dict(action='reset', offset=0, excerpt=_anchor(mapping.target_text, start).strip()))
+    selection = next((option for option in options if option['action'] == resolutions.get(ticket)), None)
+    detail = dict(reader_id=ident, position_kind=kind, old_offset=offset)
+    if selection is None:
+        issues.append(dict(issue, resolution_id=ticket, options=options, draft_offset=proposed,
+                           current_text=options[0]['excerpt']))
+        return None
+    used.add(ticket)
+    changes.append(dict(detail, **selection))
+    return selection['offset']
+
+
 def _heading_line(text, position):
     start = position[3]
     newline = text.find('\n', start)
     return text[start:] if newline < 0 else text[start:newline + 1]
 
 
-def _chapter_heading_issues(mapping, items, old_items, locate):
-    """An unchanged automatic label needs its whole old heading to survive.
+def _edit_detail(operation):
+    if operation is None:
+        return {}
+    return dict(operation_id=operation.id, edit_before=operation.before[:240],
+                edit_after=operation.after[:240])
 
-Known manual aliases describe an explicitly selected target position, so their
-labels need not equal body text. Unknown/legacy provenance is never guessed.
-"""
-    if not mapping.operations:
+
+def _chapter_detail(mapping, item, old, locate, total, operation=None, pending=False):
+    offset = item['offset']
+    if pending:
+        offset = (_nearby_offset(mapping, operation.start, total, mapping.operations[operation.index + 1:])
+                  if operation else None)
+    original = old or item
+    old_text = original.get('quote', '')
+    if old:
+        old_text = _heading_line(mapping.source_text, _position(mapping.source_text, old['offset'], locate, old['id']))
+    current = ''
+    new_title = None
+    if offset is not None and offset < total:
+        position = _position(mapping.target_text, offset, locate, item['id'])
+        current = _heading_line(mapping.target_text, position).rstrip('\n')
+        # A nearby line after a whole-heading deletion is only a place to start looking.
+        if (not pending or operation and operation.after.strip()) and current.strip() and len(current.strip()) <= 160:
+            new_title = current.strip()
+    return dict(chapter_id=item['id'], chapter_title=item['title'], original_text=old_text[:240],
+                current_text=current[:240], draft_offset=offset, new_title=new_title, pending=pending,
+                **_edit_detail(operation))
+
+
+def _chapter_heading_issues(mapping, items, old_items, locate, pending_rows):
+    if not mapping.operations and not pending_rows:
         return []
     original = {row['id']: row for row in navigation.automatic(mapping.source_text, mapping.base_revision)['items']}
     original.update({row['id']: row for row in old_items})
+    operations = {op.id: op for op in mapping.operations}
+    total = drafts.units(mapping.target_text)
     issues = []
-    for item in items:
-        if item.get('basis') in ('quick_selection', 'administrator_verified'):
+    for pending in pending_rows:
+        item = pending.get('item') if isinstance(pending, dict) else None
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not isinstance(item.get('title'), str):
+            issues.append(dict(code='unresolved_chapters', message='旧目录的待核对条目缺少章节资料。'))
             continue
-        ident = 'chapter:' + item['id']
-        issue = dict(code='chapter_origin_unverified', message='Chapter needs explicit manual verification; its old heading cannot be proved.',
-                     record_id=ident, operation_id=None, operation_index=None)
         old = original.get(item['id'])
-        if old is None or old.get('title') != item['title']:
-            issues.append(issue); continue
-        position = _position(mapping.source_text, old['offset'], locate, ident)
-        heading = _heading_line(mapping.source_text, position)
-        if not heading or heading.strip() != old['title'].strip():
-            issues.append(issue); continue
-        result = kernel.map_range(mapping, old['offset'], old['offset'] + drafts.units(heading), heading, record_id=ident)
-        if not result['ok']:
-            for problem in result['issues']:
-                issues.append(dict(problem, code='chapter_heading_changed', cause=problem['code'],
-                                   message='The full old heading was edited; verify or rename this chapter explicitly.'))
+        operation = operations.get(pending.get('operation_id'))
+        if operation is None and old:
+            position = _position(mapping.source_text, old['offset'], locate, item['id'])
+            point = kernel.map_point(mapping, old['offset'], _minimal_quote(mapping.source_text, position),
+                                     record_id=item['id'])
+            if not point['ok']:
+                operation = operations.get(point['issues'][0]['operation_id'])
+        detail = _chapter_detail(mapping, item, old, locate, total, operation, pending=True)
+        issues.append(dict(code='unresolved_chapters', message='章节原位置被修改，请重新绑定。', **detail))
+    if not mapping.operations:
+        return issues
+    for item in items:
+        position = _position(mapping.target_text, item['offset'], locate, item['id'])
+        heading = _heading_line(mapping.target_text, position)
+        checked = item.get('verified_heading')
+        if item.get('basis') in ('quick_selection', 'administrator_verified') and (
+                checked is None or checked == _text_hash(heading)):
             continue
-        mapped = result['target']['start']
-        target_position = _position(mapping.target_text, mapped, locate, ident)
-        if mapped != item['offset'] or _heading_line(mapping.target_text, target_position).strip() != item['title'].strip():
-            issues.append(dict(issue, code='chapter_heading_changed',
-                               message='Chapter moved or its final heading line changed; explicit verification is required.'))
+        old = original.get(item['id'])
+        operation = None
+        code = 'chapter_origin_unverified'
+        if old and old.get('title') == item['title']:
+            previous = _position(mapping.source_text, old['offset'], locate, item['id'])
+            old_heading = _heading_line(mapping.source_text, previous)
+            if old_heading and old_heading.strip() == old['title'].strip():
+                result = kernel.map_range(mapping, old['offset'], old['offset'] + drafts.units(old_heading),
+                                          old_heading, record_id=item['id'])
+                if result['ok'] and result['target']['start'] == item['offset'] and heading.strip() == item['title'].strip():
+                    continue
+                code = 'chapter_heading_changed'
+                if not result['ok']:
+                    operation = operations.get(result['issues'][0]['operation_id'])
+                elif mapping.operations and item['offset'] <= mapping.operations[-1].start <= item['offset'] + drafts.units(heading.rstrip('\n')):
+                    operation = mapping.operations[-1]
+        if checked is not None:
+            code = 'chapter_heading_changed'
+        detail = _chapter_detail(mapping, item, old, locate, total, operation)
+        issues.append(dict(code=code, record_id='chapter:' + item['id'],
+                           message='章节标题或定位需要确认。', **detail))
     return issues
 
 
 def build_candidate(name, source_bytes, draft, notes_raw, progress_raw, *,
                     normalize_text, normalize_highlight, text_position, chapter_at,
-                    navigation_raw=None, target_bytes=None, operations_override=None):
+                    navigation_raw=None, target_bytes=None, operations_override=None, progress_resolutions=None):
     """Return a complete candidate or issues with every new_* field set to None.
 
 Normal mode binds draft.base_revision to source bytes and uses final draft.items.
@@ -216,8 +311,7 @@ a separately monotonic draft revision during rollback.
                  'invalid_draft', 'Draft belongs to a different book or is missing.')
         _require(type(draft.get('revision')) is int and draft['revision'] >= 1,
                  'invalid_draft_revision', 'Draft revision must be a positive integer.')
-        _require(isinstance(draft.get('chapter_issues'), list) and not draft['chapter_issues'],
-                 'unresolved_chapters', 'All draft chapter issues must be resolved first.')
+        _require(isinstance(draft.get('chapter_issues'), list), 'invalid_draft', '草稿目录待核对记录无效。')
         if 'proposal_receipts' in draft:
             _require(isinstance(draft['proposal_receipts'], dict), 'invalid_receipts', 'Approval receipts must be preserved as an object.')
         override = operations_override is not None
@@ -225,10 +319,13 @@ a separately monotonic draft revision during rollback.
         built = kernel.build_mapping(source_text, operations,
                     base_revision=source_revision if override else draft.get('base_revision'),
                     current_revision=source_revision, source_size_bytes=len(source_bytes))
+        summary.update(source_units=drafts.units(source_text), operations=len(operations) if isinstance(operations, list) else None)
         if not built['ok']:
             issues.extend(built['issues'])
             return failed()
         mapping = built['mapping']
+        summary.update(target_units=drafts.units(mapping.target_text), chapter_count=len(draft.get('items') or []),
+                       pending_chapters=len(draft['chapter_issues']))
         if target_bytes is not None:
             _require(isinstance(target_bytes, bytes) and len(target_bytes) <= drafts.MAX_SOURCE_BYTES,
                      'invalid_target_bytes', 'Historical target must be bytes of at most 8 MiB.')
@@ -269,9 +366,7 @@ a separately monotonic draft revision during rollback.
                 for key, value in by_id.get(row['id'], {}).items():
                     if key not in canonical and key not in row:
                         row[key] = copy.deepcopy(value)
-            issues.extend(_chapter_heading_issues(mapping, items, previous_items, text_position))
-            if issues:
-                return failed()
+            issues.extend(_chapter_heading_issues(mapping, items, previous_items, text_position, draft['chapter_issues']))
         cursor = draft.get('cursor_offset', 0)
         _position(mapping.target_text, cursor, text_position, 'draft-cursor')
         nav_revision = nav_template.get('revision', 0)
@@ -286,7 +381,7 @@ a separately monotonic draft revision during rollback.
                          items=copy.deepcopy(items), chapter_issues=[])
         summary.update(source_revision=source_revision, target_revision=new_revision,
                        source_units=drafts.units(source_text), target_units=drafts.units(mapping.target_text),
-                       operations=len(mapping.operations), directory_only=not mapping.operations)
+                       operations=len(mapping.operations), directory_only=not mapping.operations, chapter_count=len(items))
     except CandidateError as exc:
         issues.append(exc.issue)
         return failed()
@@ -317,7 +412,14 @@ a separately monotonic draft revision during rollback.
                     start, end = _integer(highlight.get('start')), _integer(highlight.get('end'))
                     result = kernel.map_range(mapping, start, end, highlight.get('text'), record_id=ident)
                     if not result['ok']:
-                        issues.extend(result['issues']); continue
+                        operation = next((op for op in mapping.operations if op.id == result['issues'][0]['operation_id']), None)
+                        details = dict(original_text=highlight['text'][:240], **_edit_detail(operation))
+                        if operation and mapping.target_text and start is not None:
+                            projected = _nearby_offset(mapping, start, summary['target_units'])
+                            position = _position(mapping.target_text, projected, text_position, ident)
+                            details.update(draft_offset=projected, current_text=_anchor(mapping.target_text, position).strip())
+                        issues.extend(dict(issue, **details) for issue in result['issues'])
+                        continue
                     for field in ('id', 'highlight_id'):
                         if not highlight.get(field):
                             highlight[field] = hid
@@ -346,10 +448,13 @@ a separately monotonic draft revision during rollback.
         except CandidateError as exc:
             issues.append(exc.issue)
 
+    used_resolutions = set()
+    summary['progress_relocations'] = []
     progress_book = progress.get('books', {}).get(name)
     if name in progress.get('books', {}):
         try:
             rows = _progress_rows(progress_book)
+            summary['progress_total'] = sum(bool(record) for _, record in rows)
         except CandidateError as exc:
             issues.append(exc.issue); rows = []
         for ident, record in rows:
@@ -359,21 +464,19 @@ a separately monotonic draft revision during rollback.
                 continue
             try:
                 offset, old_position, revision = _verify_progress(record, source_text, source_revision, text_position, rid)
-                result = kernel.map_point(mapping, offset, _minimal_quote(source_text, old_position), record_id=rid)
-                if not result['ok']:
-                    issues.extend(result['issues']); continue
-                new_offset = result['target']['offset']
-                position = _position(mapping.target_text, new_offset, text_position, rid)
+                new_offset = _map_progress_point(mapping, offset, old_position, 'offset', ident, record, summary,
+                    progress_resolutions, used_resolutions, summary['progress_relocations'], issues, text_position)
                 tts = None
                 if 'tts_offset' in record:
                     tts = _integer(record['tts_offset'])
                     _require(tts is not None and tts >= 0, 'invalid_tts_offset', 'TTS offset must be nonnegative.', rid)
                     tts_position = _position(source_text, tts, text_position, rid)
                     if tts > 0:
-                        tts_result = kernel.map_point(mapping, tts, _minimal_quote(source_text, tts_position), record_id=rid + ':tts')
-                        if not tts_result['ok']:
-                            issues.extend(tts_result['issues']); continue
-                        tts = tts_result['target']['offset']
+                        tts = _map_progress_point(mapping, tts, tts_position, 'tts_offset', ident, record, summary,
+                            progress_resolutions, used_resolutions, summary['progress_relocations'], issues, text_position)
+                if new_offset is None or ('tts_offset' in record and tts is None):
+                    continue
+                position = _position(mapping.target_text, new_offset, text_position, rid)
                 label = _label(chapter_at, mapping.target_text, new_offset, new_revision, rid)
                 indexed = chapter_index.chapter_at(chapter_index.index_for_text(mapping.target_text, new_revision), new_offset)
                 record.update(offset=new_offset, chars=position[2], percent=new_offset / position[2] if position[2] else 0,
@@ -393,6 +496,8 @@ a separately monotonic draft revision during rollback.
             except Exception as exc:
                 issues.append(dict(code='invalid_progress_record', message=type(exc).__name__, record_id=rid,
                                    operation_id=None, operation_index=None))
+    if progress_resolutions and progress_resolutions.keys() - used_resolutions:
+        issues.append(dict(code='stale_progress_resolution', message='阅读记录或草稿已变化，请重新校验并选择新位置。'))
     if issues:
         return failed()
     return dict(ok=True, issues=[], summary=summary, new_book_bytes=new_book_bytes,

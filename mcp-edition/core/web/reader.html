@@ -2553,6 +2553,9 @@ function showHlMenu(){
     const act=btn.dataset.act;
     btn.hidden=['edit','chapter'].includes(act)?!canManageLibrary:!!state.book.isDraft && ['line','note','read'].includes(act);
   }
+  const chapterAction = hlMenu.querySelector('[data-act=chapter]');
+  chapterAction.textContent = state.book.isDraft && typeof publicationChapterBinding !== 'undefined' &&
+    publicationChapterBinding?.name === state.book.name ? '绑定到此章节' : '设为章节';
   const rect = hlSel.rect;
   m.classList.add("on");
   // 水平居中
