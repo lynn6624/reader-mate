@@ -288,6 +288,15 @@ def test_full_chapter_heading_guard():
     uncertain = copy.deepcopy(draft)
     uncertain['items'][0].update(title='来历不明的旧别名', basis='legacy_unknown')
     rejected(candidate(fixture, draft=uncertain), 'chapter_origin_unverified')
+    issue = next(item for item in candidate(fixture)['issues'] if item.get('chapter_id'))
+    check(issue['chapter_title'] == '第一章 起点' and issue['new_title'] == '第一章 起')
+    check(issue['original_text'].strip() == '第一章 起点' and issue['current_text'] == '第一章 起')
+    check(candidate(fixture)['summary']['source_units'] == drafts.units(text))
+    check(candidate(fixture)['summary']['target_units'] == drafts.units(target))
+    check(candidate(fixture)['summary']['chapter_count'] == len(draft['items']))
+    rolled = drafts.undo_draft_edit(draft, target, 'delete_title_tail', set())
+    check(rolled['operations'] == [] and rolled['revision'] == draft['revision']+1)
+    check(rolled['items'] == fixture['nav']['items'])
     # Growing a heading at EOF changes its full line even though range-end
     # insertion affinity correctly excludes the appended text from the old quote.
     text = '第一章 末尾'
@@ -329,7 +338,51 @@ def test_additional_legacy_and_tts_edges():
     check(result['new_progress']['books'][NAME]['retired.old']['tts_offset'] == 0)
 
 
+def test_explicit_progress_choices():
+    text = '旧😀序。正文😀结束'
+    raw = text.encode('utf-8')
+    revision = sha(raw)
+    nav = dict(navigation.automatic(text, revision), name=NAME)
+    draft = drafts.create(NAME, text, revision, nav)
+    cut = drafts.units('旧😀序。')
+    draft, target, _ = drafts.edit(draft, text,
+        dict(request_id='delete_opening_text', base_revision=revision, expected_revision=1,
+             start=0, end=cut, quote='旧😀序。', replacement=''))
+    total = drafts.units(text)
+    def reading(position, tts=0):
+        return dict(offset=position, anchor=anchor(text, position), chars=total, percent=position/total,
+                    tts_offset=tts, book_revision=revision, revision=0, extra='preserve')
+    progress = {'books': {NAME: {'new_reader': reading(0), 'listening_reader': reading(1, 3),
+                                  'other_reader': reading(cut)}}}
+    fixture = dict(raw=raw, text=text, target=target, draft=draft, nav=nav, notes={}, progress=progress)
+    options = candidate(fixture, progress_resolutions={})
+    rejected(options, 'point_overlap')
+    by_position = {(i['reader_id'], i['position_kind']): i for i in options['issues']}
+    check(len(by_position) == 3)
+    check([o['action'] for o in by_position['new_reader', '阅读进度']['options']] == ['nearby', 'reset'])
+    check(all([o['action'] for o in i['options']] == ['nearby'] for key, i in by_position.items()
+              if key[0] == 'listening_reader'))
+    choices = {issue['resolution_id']: 'reset' if issue['reader_id'] == 'new_reader' else 'nearby'
+               for issue in by_position.values()}
+    result = candidate(fixture, progress_resolutions=choices)
+    check(result['ok'], result['issues'])
+    kept = result['new_progress']['books'][NAME]
+    check(all(row['extra'] == 'preserve' and row['revision'] == 1 for row in kept.values()))
+    check(kept['new_reader']['offset'] == 0 and kept['listening_reader']['tts_offset'] == 0)
+    check(kept['new_reader']['anchor'].startswith('正文😀'))
+    check(kept['other_reader']['offset'] == 0)
+    check(progress['books'][NAME]['listening_reader']['offset'] == 1)
+
+    wrong = dict(choices)
+    wrong[by_position['listening_reader', '阅读进度']['resolution_id']] = 'reset'
+    rejected(candidate(fixture, progress_resolutions=wrong), 'stale_progress_resolution')
+    newer = copy.deepcopy(progress)
+    newer['books'][NAME]['new_reader']['revision'] = 2
+    rejected(candidate(fixture, progress_raw=newer, progress_resolutions=choices), 'stale_progress_resolution')
+
+
 if __name__ == '__main__':
+    test_explicit_progress_choices()
     test_complete_candidate()
     test_legacy_empty_and_raw_formats()
     test_failures()

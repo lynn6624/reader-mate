@@ -166,9 +166,13 @@ def run():
                     start=offset(TEXT, quote), end=offset(TEXT, quote) + units(quote), quote=quote, replacement=""))
                 with sync_playwright() as playwright:
                     executable = os.environ.get("CHROME_TEST") or ("C:/Program Files/Google/Chrome/Application/chrome.exe" if os.name == "nt" else "/usr/bin/chromium")
-                    browser = playwright.chromium.launch(executable_path=executable, headless=True)
+                    webkit = os.environ.get("PUBLICATION_WEBKIT") == "1"
+                    browser = (playwright.webkit.launch(headless=True) if webkit else
+                               playwright.chromium.launch(executable_path=executable, headless=True))
                     try:
-                        context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+                        profile = dict(playwright.devices["iPhone 13"]) if webkit else {}
+                        profile.update(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+                        context = browser.new_context(**profile)
                         page = context.new_page()
                         errors = []
                         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -181,12 +185,57 @@ def run():
                             page.locator("#publicationDialog:not([hidden])").wait_for()
                             page.wait_for_function("!publicationState.busy")
                         open_publication()
+                        old_offset = offset(TEXT, quote)
+                        def save_agent(position, expected_revision):
+                            return request("/api/progress", dict(name=NAME, offset=position,
+                                book_revision=revision, expected_revision=expected_revision), token="synthetic-agent")[1]
+                        saved = save_agent(old_offset, 0)
                         before = protected()
                         scroll = page.evaluate("view.scrollTop")
-                        page.locator("#publicationPreview").click()
-                        page.wait_for_function("publicationState.preview?.valid===true && !publicationState.busy")
+
+                        def preview_publication():
+                            page.locator("#publicationPreview").tap()
+                            page.wait_for_function("publicationState.preview?.valid && !publicationState.busy")
+
+                        def assert_no_overflow(width):
+                            geometry = page.locator("#publicationDialog .rm-review-body").evaluate(
+                                "el => [el.getBoundingClientRect().right, el.scrollWidth, el.clientWidth, visualViewport.scale]")
+                            assert geometry[0] <= width and geometry[1] <= geometry[2]+1 and geometry[3] == 1, geometry
+
+                        page.set_viewport_size({"width": 320, "height": 720})
+                        preview_publication()
+                        assert page.locator("#publicationAcknowledge").is_disabled()
+                        assert "原保存位置的文字已被删除" in page.locator("#publicationIssues").inner_text()
+                        assert page.locator("[data-resolution=reset]").count() == 0
+                        assert_no_overflow(320)
+                        label = page.locator("#publicationAcknowledgeText")
+                        label.scroll_into_view_if_needed()
+                        box = label.bounding_box()
+                        page.touchscreen.tap(box["x"]+8, box["y"]+8)
+                        assert not page.locator("#publicationAcknowledge").is_checked()
+                        page.locator("[data-resolution=nearby]").tap()
+                        page.wait_for_function("publicationState.preview?.canCommit && !publicationState.busy")
+                        assert_no_overflow(320)
+                        page.locator("#publicationAcknowledgeText").tap()
+                        assert page.locator("#publicationAcknowledge").is_checked()
+                        assert page.locator("#publicationConfirm").is_enabled()
+                        assert protected() == before
+                        selected = page.evaluate("publicationState.preview")
+                        save_agent(old_offset + 1, saved['revision'])
+                        current_progress = protected()
+                        request("/api/publication/commit", dict(name=NAME, preview_digest=selected['digest'],
+                            progress_resolutions=selected['choices'], request_id="stale_progress_choice_0001"), expected=409)
+                        assert protected() == current_progress
+                        before = current_progress
+                        preview_publication()
+                        page.locator("[data-resolution=nearby]").tap()
+                        page.wait_for_function("publicationState.preview?.canCommit && !publicationState.busy")
+                        page.locator("#publicationAcknowledge").tap()
+                        assert page.locator("#publicationAcknowledge").is_checked()
+                        page.locator("#publicationAcknowledge").tap()
+                        assert not page.locator("#publicationAcknowledge").is_checked()
                         assert page.locator("#publicationConfirm").is_disabled()
-                        assert page.locator("#publicationAcknowledge").is_enabled()
+                        page.set_viewport_size({"width": 390, "height": 844})
                         # Space on a focused Close button correctly activates it.
                         # Exercise scrolling/reader shortcuts from the modal body instead.
                         page.locator("#publicationDialog .rm-review-body").evaluate("element=>{element.tabIndex=0;element.focus()}")
@@ -209,8 +258,10 @@ def run():
                         assert page.locator("#publicationSummary").inner_text() == summary
                         assert page.locator("#publicationRetry").is_hidden()
                         page.unroute("**/api/publication/commit", stale)
-                        page.locator("#publicationPreview").click()
-                        page.wait_for_function("publicationState.preview?.valid===true && !publicationState.busy")
+                        preview_publication()
+                        page.locator("[data-resolution=nearby]").tap()
+                        page.wait_for_function("publicationState.preview?.canCommit && !publicationState.busy")
+                        selected_offset = page.evaluate("publicationState.preview.result.summary.progress_relocations[0].offset")
                         identifiers = []
                         def lost_response(route):
                             identifiers.append(route.request.post_data_json["request_id"])
@@ -221,8 +272,8 @@ def run():
                             else:
                                 route.continue_()
                         page.route("**/api/publication/commit", lost_response)
-                        page.locator("#publicationAcknowledge").check()
-                        page.locator("#publicationConfirm").click()
+                        page.locator("#publicationAcknowledgeText").tap()
+                        page.locator("#publicationConfirm").tap()
                         page.wait_for_function("publicationState.retryable && !publicationState.busy")
                         assert page.locator("#publicationConfirm").is_disabled()
                         page.locator("#publicationRetry").click()
@@ -234,6 +285,9 @@ def run():
                             page.screenshot(path=str(artifacts / "published-390.png"), full_page=True)
                         current = request("/api/book" + query)[1]
                         assert current["publication_generation"] > 0 and quote not in current["text"]
+                        assert current["by_who"]["agent"]["offset"] == selected_offset
+                        assert current["by_who"]["agent"]["revision"] == saved["revision"] + 2
+                        print("PASS affected progress: disabled checkbox, touch recovery, stale choice rejected, another reader retained", flush=True)
                         mark = "第250段"
                         start = offset(current["text"], mark)
                         payload = dict(name=NAME, start=start, end=start + units(mark), text=mark)
@@ -284,6 +338,8 @@ def run():
                             assert plan["can_commit"]
                             request("/api/publication/commit", dict(name=NAME, preview_digest=plan["preview_digest"],
                                 request_id="quota_browser_publish_%04d" % sequence))
+                        page.reload()
+                        page.wait_for_function("state.book && canManageLibrary")
                         open_publication()
                         at_capacity = protected()
                         page.locator("#publicationPreview").tap()
@@ -391,6 +447,96 @@ def run():
                         page.wait_for_function("typeof state!=='undefined' && state.book")
                         assert page.locator("#btnPublication").is_hidden()
                         assert request("/api/publication/preview", {"name": NAME}, token="synthetic-agent", expected=None)[0] == 403
+                        context.close()
+                        name = "章节定位回归.txt"
+                        chapter_text = "第一章 合成测试\n正文保留。\n" + "".join(
+                            f"第{index}章 正文{index}\n后续内容。\n" for index in range(2, 47))
+                        chapter_path = core / "书库" / name
+                        chapter_path.write_text(chapter_text, encoding="utf-8")
+                        chapter_query = "?" + urllib.parse.urlencode({"name":name})
+                        chapter_book = request("/api/book" + chapter_query)[1]
+                        chapter_revision = chapter_book["book_revision"]
+                        request("/api/progress", dict(name=name, offset=0, book_revision=chapter_revision, expected_revision=0))
+                        request("/api/draft/start", dict(name=name, book_revision=chapter_revision))
+
+                        def edit_chapter_text(start, quote, replacement, request_id):
+                            draft_status = request("/api/draft" + chapter_query)[1]
+                            return request("/api/draft/edit", dict(name=name, base_revision=chapter_revision,
+                                expected_revision=draft_status["draft_revision"], request_id=request_id,
+                                start=start, end=start+units(quote), quote=quote, replacement=replacement))[1]
+
+                        edit_chapter_text(offset(chapter_text, "测试"), "测试", "核对", "heading_tail_changed_001")
+                        context = browser.new_context(**profile)
+                        page = context.new_page()
+                        page.on("pageerror", lambda error: errors.append(str(error)))
+                        page.goto(origin + "/?who_token=synthetic-owner")
+                        page.wait_for_function("state.book && canManageLibrary")
+                        page.evaluate("name=>openBook(name)", name)
+                        page.wait_for_function("name=>state.book?.name===name", arg=name)
+                        page.set_viewport_size({"width": 320, "height": 720})
+                        open_publication()
+                        preview_publication()
+                        issue = page.locator("#publicationIssues .rm-publication-detail").first
+                        assert "第一章 合成测试" in issue.inner_text() and "第一章 合成核对" in issue.inner_text()
+                        assert "The full old heading" not in issue.inner_text()
+                        summary = page.evaluate("publicationState.preview.result.summary")
+                        assert (summary["old_units"], summary["new_units"], summary["edit_count"], summary["chapter_count"]) == (
+                            units(chapter_text), units(chapter_text), 1, 46), summary
+                        assert page.locator("#publicationConfirm").is_disabled()
+                        assert_no_overflow(320)
+                        issue.get_by_role("button", name="定位到草稿").tap()
+                        page.wait_for_function("publicationDialog.hidden && state.book.isDraft && state.preciseOffset===0")
+                        page.locator("#publicationDraftGuide button").tap()
+                        page.wait_for_function("publicationState.preview?.valid && !publicationState.busy")
+                        page.once("dialog", lambda dialog: dialog.accept())
+                        issue.get_by_role("button", name="撤销相关修改").tap()
+                        page.wait_for_function("publicationState.preview?.canCommit && !publicationState.busy")
+                        assert request("/api/draft" + chapter_query)[1]["edit_count"] == 0
+                        assert request("/api/draft" + chapter_query)[1]["text"].startswith("第一章 合成测试")
+                        edit_chapter_text(offset(chapter_text, "测试"), "测试", "核对", "heading_tail_changed_002")
+                        preview_publication()
+                        issue.get_by_role("button", name="确认章节名为「第一章 合成核对」").tap()
+                        page.wait_for_function("publicationState.preview?.canCommit && !publicationState.busy")
+                        table = request("/api/draft/navigation" + chapter_query)[1]
+                        stable_id = table["items"][0]["id"]
+                        assert table["items"][0]["title"] == "第一章 合成核对"
+                        # Deleting the heading start removes its anchor. Bind the old ID to chosen new text.
+                        edit_chapter_text(0, "第一章 ", "", "heading_start_removed_001")
+                        preview_publication()
+                        assert "另有 1 项待绑定" in page.locator("#publicationSummary").inner_text()
+                        assert page.locator("#publicationAcknowledge").is_disabled()
+                        issue.get_by_role("button", name="重新绑定章节").tap()
+                        page.wait_for_function("publicationChapterBinding?.issue.chapter_id === " + json.dumps(stable_id))
+                        page.evaluate("""() => {
+                            const node = document.querySelector('#reader .seg').firstChild;
+                            const range = document.createRange();
+                            const text = node.nodeType === Node.TEXT_NODE ? node : node.firstChild;
+                            range.setStart(text,0); range.setEnd(text,4);
+                            const selection = getSelection();
+                            selection.removeAllRanges(); selection.addRange(range);
+                            onSelectionChange();
+                        }""")
+                        page.get_by_role("button", name="绑定到此章节").tap()
+                        page.locator("#chapterTitle").fill("第一章 已重新绑定")
+                        with page.expect_response("**/api/draft/chapter", timeout=5000) as saved_chapter:
+                            page.locator("#chapterSave").tap()
+                        response = saved_chapter.value
+                        assert response.ok, response.text()
+                        page.locator("#publicationDialog").wait_for()
+                        page.wait_for_function("!publicationState.busy")
+                        assert page.locator("#publicationIssues").get_by_text("user 的阅读进度", exact=True).is_visible()
+                        assert page.locator("#publicationAcknowledge").is_disabled()
+                        page.locator("[data-resolution=reset]").tap()
+                        page.wait_for_function("publicationState.preview?.canCommit && !publicationState.busy")
+                        table = request("/api/draft/navigation" + chapter_query)[1]
+                        assert table["items"][0]["id"] == stable_id and not table["chapter_issues"]
+                        assert chapter_path.read_text(encoding="utf-8") == chapter_text
+                        page.locator("#publicationAcknowledgeText").tap()
+                        page.locator("#publicationConfirm").tap()
+                        page.wait_for_function("publicationDialog.hidden && !publicationState.busy")
+                        assert request("/api/book" + chapter_query)[1]["text"].startswith("合成核对")
+                        assert request("/api/navigation" + chapter_query)[1]["items"][0]["id"] == stable_id
+                        print("PASS chapter issues: accurate 46-entry preview, touch navigation, undo, rename, same-ID rebind, separate progress reset and publish at 320 px", flush=True)
                         context.close()
                         assert not errors, errors
                     except BaseException:

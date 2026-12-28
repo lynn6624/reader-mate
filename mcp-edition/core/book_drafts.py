@@ -131,16 +131,22 @@ def edit(value,text,data):
         off=row['offset']
         if start<=off<end:
             invalid[row['id']]=row.get('parent_id')
-            value['chapter_issues'].append(dict(item=row,reason='章节标题位于被替换或删除的选区，需重新定位'))
+            value['chapter_issues'].append(dict(item=row,operation_id=ident,reason='章节标题位于被替换或删除的选区，需重新定位'))
             continue
         if off>=end:row['offset']+=delta
         row['quote']=nav.quote_at(result_raw,row['offset'])
         rows.append(row)
+    parent_changes = {}
     for row in rows:
-        while row.get('parent_id') in invalid:row['parent_id']=invalid[row['parent_id']]
+        before_parent = row.get('parent_id')
+        while row.get('parent_id') in invalid:
+            row['parent_id'] = invalid[row['parent_id']]
+        if before_parent != row.get('parent_id'):
+            parent_changes[row['id']] = [before_parent, row.get('parent_id')]
     nav.validate(rows,result)
     value['items']=rows
-    value['operations'].append(dict(id=ident,start=start,end=end,before=before,after=after,request_digest=fingerprint,author_id='user',created=stamp()))
+    value['operations'].append(dict(id=ident,start=start,end=end,before=before,after=after,request_digest=fingerprint,author_id='user',created=stamp(),
+        chapter_parent_changes=parent_changes, draft_revision=value['revision']+1))
     value.update(revision=value['revision']+1,updated=stamp(),updated_by='user',cursor_offset=start)
     return value,result,False
 
@@ -161,10 +167,19 @@ def change_chapter(rows,text,data):
         if not selected or selected!=data.get('quote'):raise DraftError('章节选区与正文不一致，请重新选择')
         title=data.get('title')
         if not isinstance(title,str):raise DraftError('请输入章节标题',400)
-        row=dict(id=ident or 'manual_'+secrets.token_hex(10),title=title,offset=start,parent_id=data.get('parent_id'),quote=nav.quote_at(raw,start),basis='quick_selection')
+        row = dict(target or {})
+        suffix = raw[start*2:].decode('utf-16-le')
+        heading, sep, _ = suffix.partition('\n')
+        row.update(id=ident or 'manual_'+secrets.token_hex(10), title=title, offset=start,
+                   parent_id=data.get('parent_id'), quote=nav.quote_at(raw,start), basis='quick_selection',
+                   verified_heading=hashlib.sha256((heading + sep).encode('utf-8')).hexdigest())
         if target:rows[rows.index(target)]=row
         else:rows.append(row)
     else:raise DraftError('目录操作无效',400)
+    return order_chapters(rows, text)
+
+
+def order_chapters(rows, text):
     byid={r['id']:r for r in rows};out=[];visiting=set();children={}
     for row in rows:children.setdefault(row.get('parent_id'),[]).append(row)
     for group in children.values():group.sort(key=lambda r:r['offset'])
@@ -178,8 +193,51 @@ def change_chapter(rows,text,data):
     for row in children.get(None,[]):visit(row)
     if len(out)!=len(rows):raise DraftError('目录层级存在循环',400)
     checked=nav.validate(out,text)
-    for row,original in zip(checked,out):row['basis']=original.get('basis','administrator_verified')
-    return checked
+    return [{**original, **row, 'basis': original.get('basis', 'administrator_verified')}
+            for row, original in zip(checked, out)]
+
+
+def undo_draft_edit(value, text, operation_id, pending_ids):
+    """Remove the latest text edit by exact inverse and restore verified chapter anchors."""
+    value = copy.deepcopy(value)
+    if not value['operations'] or value['operations'][-1]['id'] != operation_id:
+        raise DraftError('只能撤销最近一次正文修改。请重新绑定章节，或先处理后续修改。')
+    if operation_id.startswith('approve_'):
+        raise DraftError('此正文修改来自已通过的校对建议，请重新绑定章节。')
+    operation = value['operations'][-1]
+    start, end = operation['start'], operation['start'] + units(operation['after'])
+    raw = text.encode('utf-16-le')
+    if span(raw, start, end) != operation['after']:
+        raise DraftError('草稿正文已变化，请重新校验。')
+    previous = raw[:start*2] + operation['before'].encode('utf-16-le') + raw[end*2:]
+    for row in value['items']:
+        if start <= row['offset'] < end:
+            raise DraftError('已有目录项绑定到这段新文字，请先重新绑定目录项。')
+        if row['offset'] >= end:
+            row['offset'] += operation['end'] - end
+        row['quote'] = nav.quote_at(previous, row['offset'])
+    pending = []
+    for issue in value['chapter_issues']:
+        row = issue.get('item') if isinstance(issue, dict) else None
+        if not isinstance(row, dict):
+            pending.append(issue)
+            continue
+        if issue.get('operation_id') == operation_id or row['id'] in pending_ids:
+            if not start <= row['offset'] < operation['end'] or row['quote'] != nav.quote_at(previous, row['offset']):
+                raise DraftError('待恢复目录项的位置无法验证，请重新绑定。')
+            value['items'].append(row)
+        else:
+            pending.append(issue)
+    if operation.get('draft_revision') == value['revision']:
+        for row in value['items']:
+            parents = operation.get('chapter_parent_changes', {}).get(row['id'])
+            if parents and row.get('parent_id') == parents[1]:
+                row['parent_id'] = parents[0]
+    value['items'] = order_chapters(value['items'], previous.decode('utf-16-le'))
+    value['chapter_issues'] = pending
+    value['operations'].pop()
+    value.update(revision=value['revision']+1, updated=stamp(), updated_by='user', cursor_offset=start)
+    return value
 
 
 def save(root,name,value):
