@@ -51,10 +51,13 @@ def epub(ncx=False,broken=None):
     if broken=='entity':files['OEBPS/one.xhtml']='<!DOCTYPE html [<!ENTITY x "secret">]>'+files['OEBPS/one.xhtml']
     if broken=='oversize':files['OEBPS/two.xhtml']='x'*(4*1024*1024+1)
     if broken=='outside':files['OEBPS/nav.xhtml']=files['OEBPS/nav.xhtml'].replace('two.xhtml#two','https://example.com/private')
-    if broken in ('image-cover','image-fragment','image-valid-fragment'):
+    if broken in ('svg','empty','missing-image','image-cover','image-fragment','image-valid-fragment'):
         files['OEBPS/book.opf']=files['OEBPS/book.opf'].replace('<item id="two"','<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/><item id="two"').replace('<itemref idref="one"/>','<itemref idref="cover"/><itemref idref="one"/>')
         files['OEBPS/cover.xhtml']='<html><body><h1 id="cover-heading"><img src="cover.jpg"/></h1></body></html>'
-        fragment={'image-fragment':'#missing','image-valid-fragment':'#cover-heading'}.get(broken,'')
+        if broken!='missing-image':files['OEBPS/cover.jpg']=b'image'
+        if broken=='empty':files['OEBPS/cover.xhtml']='<html><body><svg/></body></html>'
+        if broken=='svg':files['OEBPS/cover.xhtml']='<html><body><svg xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="cover.jpg"/></svg></body></html>'
+        fragment={'image-fragment' :'#missing','image-valid-fragment':'#cover-heading'}.get(broken,'')
         files['OEBPS/nav.xhtml']=files['OEBPS/nav.xhtml'].replace('one.xhtml#one','cover.xhtml'+fragment)
     stream=io.BytesIO()
     with zipfile.ZipFile(stream,'w',zipfile.ZIP_DEFLATED) as z:
@@ -90,7 +93,8 @@ def unit_tests():
     assert extract_document(io.BytesIO(epub(broken='image-valid-fragment'))) == cover
     assert cover['items'][1]['offset']==cover['items'][0]['offset']
     assert any('纯图片扉页' in message for message in cover['warnings'])
-    for mode in ('missing','fragment','xml','entity','oversize','outside','image-fragment'):
+    assert extract_document(io.BytesIO(epub(broken='svg'))) == cover
+    for mode in ('empty','missing-image','missing','fragment','xml','entity','oversize','outside','image-fragment'):
         try:extract_document(io.BytesIO(epub(broken=mode)))
         except ValueError:pass
         else:raise AssertionError('Incomplete/malformed EPUB accepted: '+mode)
@@ -171,7 +175,16 @@ def integration(browser=True):
             native=request('/api/navigation?name=native.txt')[1];assert native['source']=='epub' and len(native['items'])==4
             doc=request('/api/book?name=native.txt')[1]
             for item in native['items']:assert quote(doc['text'],item['offset'])==item['quote']
-            for broken in ('missing','fragment','xml'):
+            if os.getenv('READER_PRIDE_EPUB'):
+                raw=Path(os.environ['READER_PRIDE_EPUB']).read_bytes()
+                code,result=request('/api/import?name=pride.epub&category=literature',raw=raw)
+                assert code==200,result
+                items=request('/api/navigation?name=pride.txt')[1]['items']
+                assert sum(i['title'].startswith('Chapter') for i in items)==61
+                assert sum('纯图片页面' in w for w in result['warnings'])==2
+                assert store.read_bytes()==before and notes.read_bytes()==before_notes
+                print('PASS real EPUB',len(raw),result['chars'],len(items),len(result['warnings']))
+            for broken in ('missing','fragment','xml','empty','missing-image'):
                 assert request('/api/import?name='+broken+'.epub',raw=epub(broken=broken))[0]==400
                 assert not (base/'书库'/(broken+'.txt')).exists()
             assert request('/api/import?name=forbidden.epub',who='004',raw=epub())[0]==403

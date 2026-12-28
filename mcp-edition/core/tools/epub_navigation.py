@@ -73,6 +73,11 @@ def extract_document(source):
         if len(infos)>2048 or len(set(names))!=len(names):raise ValueError('EPUB资源过多或存在重复路径')
         if any(i.flag_bits&1 for i in infos):raise ValueError('不支持加密EPUB资源')
         if any(i.file_size>MAX_MEMBER for i in infos) or sum(i.file_size for i in infos)>MAX_EXPANDED:raise ValueError('EPUB解压内容超过资源限制：单文件4MB/总计32MB')
+        if archive.testzip() is not None:
+            raise ValueError('ZIP 完整性校验失败（CRC），请重新下载')
+        def require_image(path):
+            if path not in names or not archive.getinfo(path).file_size:
+                raise ValueError('EPUB图片资源缺失或为空：'+path)
         def read_xml(path):
             if time.monotonic()-started>20:raise ValueError('EPUB转换超时')
             try:raw=archive.read(path)
@@ -109,25 +114,39 @@ def extract_document(source):
         documents={};texts=[];global_units=global_py=0;warnings=[];body_headings=[];image_only={}
         if title:
             texts.append(title+'\n\n');global_units=len(texts[0].encode('utf-16-le'))//2;global_py=len(texts[0])
+        inferred_nav=None
         for item in ordered:
             path=item['path']
             if path in documents:raise ValueError('EPUB spine重复同一资源，无法唯一映射')
             if 'nav' in item['properties']:continue
             if item['media'].startswith('image/'):
-                if path not in names:raise ValueError('EPUB封面资源缺失')
+                require_image(path)
                 image_only[path]=set()
-                warnings.append('已忽略不含文字的图片资源');continue
+                warnings.append('已跳过纯图片资源：'+path);continue
             if item['media'] not in ('application/xhtml+xml','text/html') and not (not item['media'] and path.lower().endswith(('.xhtml','.html','.htm'))):raise ValueError('EPUB spine含不支持的正文类型')
             document=read_xml(path);builder=Builder()
             body=next((n for n in document.iter() if tag(n)=='body'),None)
             if body is None:raise ValueError('EPUB正文缺少body')
             builder.visit(body);text=''.join(builder.parts).rstrip()
             if not text:
-                if any(tag(n) in ('img','svg','image') for n in body.iter()):
+                toc=next((n for n in body.iter() if tag(n)=='nav' and
+                    ('toc' in n.get('{http://www.idpf.org/2007/ops}type','').split() or n.get('role')=='doc-toc')
+                    and any(tag(a)=='a' and a.get('href') for a in n.iter())),None)
+                if toc is not None:
+                    inferred_nav=inferred_nav or item
+                    warnings.append('已识别独立目录页：'+path)
+                    continue
+                images=[n for n in body.iter() if tag(n) in ('img','image')]
+                if images:
+                    for image in images:
+                        href=image.get('src') if tag(image)=='img' else (image.get('href') or image.get('{http://www.w3.org/1999/xlink}href'))
+                        if not href or not urlsplit(href.strip()).path:
+                            raise ValueError('EPUB图片缺少资源路径：'+path)
+                        require_image(reference(path,href.strip())[0])
                     # No text was emitted, so the builder still holds the page's IDs.
                     image_only[path]={ident for ident,count in Counter(builder.pending).items() if count==1}
-                    warnings.append('已忽略不含文字的图片页面');continue
-                raise ValueError('EPUB spine有空白正文，拒绝伪成功导入')
+                    warnings.append('已跳过纯图片页面：'+path);continue
+                raise ValueError('EPUB存在空白正文：'+path)
             documents[path]=dict(base=global_units,py=global_py,anchors=builder.anchors,length=len(text.encode('utf-16-le'))//2,
                                  first_heading=builder.headings[0] if builder.headings else None)
             for h in builder.headings:
@@ -156,7 +175,7 @@ def extract_document(source):
                 if tag(child) in ('ol','ul'):
                     for nested in child:
                         if tag(nested)=='li':walk_html_li(nested,ident,base,depth+1)
-        native=next((item for item in manifest.values() if 'nav' in item['properties']),None)
+        native=next((item for item in manifest.values() if 'nav' in item['properties']),inferred_nav)
         if native:
             nav=read_xml(native['path'])
             section=next((n for n in nav.iter() if tag(n)=='nav' and ('toc' in n.get('{http://www.idpf.org/2007/ops}type','').split() or n.get('role')=='doc-toc')),None)
@@ -232,9 +251,12 @@ def main():
         except ImportError:pass
         result=extract_document(args.input)
         Path(args.output).write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8',newline='\n')
+    except zipfile.BadZipFile as exc:
+        print('ZIP 完整性校验失败' if 'CRC' in str(exc) else 'EPUB 文件损坏或下载不完整',file=sys.stderr)
+        return 1
     except (Exception,MemoryError) as exc:
         # No book text, credential, or local path in errors sent to the browser.
-        message=str(exc) if isinstance(exc,ValueError) else 'EPUB转换失败或资源不足；未导入部分正文'
+        message=str(exc) if isinstance(exc,ValueError) else ('EPUB转换资源不足' if isinstance(exc,MemoryError) else 'EPUB文件结构不支持或已损坏')
         print(message,file=sys.stderr);return 1
     return 0
 

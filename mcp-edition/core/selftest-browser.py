@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as directory:
     shutil.copy(ROOT / "chapter_index.py", base / "chapter_index.py")
     shutil.copy(ROOT / "navigation.py", base / "navigation.py")
     shutil.copy(ROOT / "progress_catalog.py", base / "progress_catalog.py")
+    shutil.copytree(ROOT / "tools", base / "tools")
     shutil.copytree(ROOT / "web", base / "web")
     with_kindle = (ROOT / "extensions" / "kindle.py").exists()
     if with_kindle:
@@ -199,6 +200,9 @@ with tempfile.TemporaryDirectory() as directory:
                     page.screenshot(path=str(pathlib.Path(artifact) / 'upload-categories-mobile.png'))
                 page.locator("#uploadSubmit").tap()
                 page.wait_for_function("document.querySelector('#uploadDialog').hidden && document.querySelectorAll('#libList .book').length === 3")
+                assert page.locator("#importResult").is_visible()
+                assert page.locator("#resultRows p").count() == 2
+                page.locator("#resultClose").tap()
                 page.locator("#libQuery").fill("ui-tools")
                 assert page.locator('.shelf-group[data-category=humanities] .book').is_visible()
                 page.locator('.shelf-group[data-category=humanities] .book-category select').select_option("web-fiction")
@@ -232,6 +236,21 @@ with tempfile.TemporaryDirectory() as directory:
                 page.locator('[aria-label="删除我的书架"]').tap()
                 page.wait_for_function("document.querySelectorAll('[data-category=uncategorized] .book').length === 3")
                 assert request('/api/reading-progress?name=test.txt')['progress'] == saved
+                if os.environ.get("READER_PRIDE_EPUB"):
+                    page.locator("#fileInput").set_input_files([
+                        {"name":"pride.epub","mimeType":"application/epub+zip","buffer":pathlib.Path(os.environ["READER_PRIDE_EPUB"]).read_bytes()},
+                        *[{"name":f"bad-{i}.epub","mimeType":"application/epub+zip","buffer":b"PK\x03\x04bad"} for i in range(5)]])
+                    page.locator("#uploadCategory").select_option("literature")
+                    page.locator("#uploadSubmit").tap()
+                    page.locator("#importResult").wait_for()
+                    assert page.locator("#resultRows p").count()==7, page.locator("#resultRows").inner_text()
+                    assert page.locator("#resultRows").inner_text().count("损坏")==5
+                    assert "cover_page.xhtml" in page.locator("#resultRows").inner_text()
+                    assert "part0001.xhtml" in page.locator("#resultRows").inner_text()
+                    page.wait_for_timeout(7200)
+                    assert page.locator("#importResult").is_visible()
+                    page.locator("#resultClose").tap()
+                    print("PASS persistent mixed batch 1 success, 5 errors, all warnings")
                 context.close()
                 desktop = browser.new_context(viewport={"width": 1280, "height": 820})
                 desktop_page = desktop.new_page()
