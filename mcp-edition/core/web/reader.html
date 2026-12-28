@@ -171,6 +171,12 @@
   .book-category select{min-height:36px;max-width:100%;font:inherit;padding:5px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
   #importTrigger[hidden],#uploadDialog[hidden]{display:none}
   #uploadDialog{position:fixed;inset:0;z-index:85;background:rgba(40,32,24,.4);display:flex;align-items:center;justify-content:center;padding:14px;font-family:system-ui,"Microsoft YaHei",sans-serif}
+  #importResult{width:min(500px,92vw);max-height:86vh;padding:18px;border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);font:14px/1.6 system-ui}
+  #importResult::backdrop{background:rgba(40,32,24,.45)}
+  #resultRows{overflow:auto;max-height:56vh;overscroll-behavior:contain;overflow-wrap:anywhere;white-space:pre-wrap}
+  #resultRows p{margin:6px 0;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  #resultRows h3{margin:12px 0 4px;font-size:15px}
+  #resultClose{width:100%;min-height:44px;margin-top:12px}
   #uploadForm{width:min(520px,100%);max-height:88vh;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:18px;background:var(--card);color:var(--fg)}
   #uploadForm h2{font-size:18px;margin:0 0 12px}
   #uploadForm label{display:block;font-size:13px;margin:12px 0}
@@ -627,6 +633,11 @@
   </form>
 </div>
 
+<dialog id="importResult" aria-labelledby="resultTitle">
+  <strong id="resultTitle"></strong>
+  <div id="resultRows" tabindex="0"></div>
+  <button class="btn primary" id="resultClose" autofocus>关闭</button>
+</dialog>
 <aside id="searchPanel">
   <header>
     <input id="q" placeholder="全书搜索…（回车）" autocomplete="off">
@@ -2381,7 +2392,7 @@ $("#uploadForm").addEventListener("submit", async e => {
   }
   uploadBusy = true;
   $("#uploadForm").querySelectorAll("button,select").forEach(el => { el.disabled = true; });
-  let ok = 0;
+  const succeeded = [];
   const failed = [];
   const importWarnings = [];
   for (const [index, f] of pendingUploads.entries()){
@@ -2389,14 +2400,30 @@ $("#uploadForm").addEventListener("submit", async e => {
     try {
       const r = await fetchAuth("/api/import?name=" + encodeURIComponent(f.name) +
         "&category=" + encodeURIComponent(choices[index]), { method: "POST", body: f });
-      const j = await r.json();
-      if (j.ok){ok++;if(j.warnings && j.warnings.length)importWarnings.push(f.name+'：'+j.warnings[0]);}
-      else failed.push(f.name + "：" + (j.error || "导入失败"));
-    } catch (e){ failed.push(f.name + "：连接后端失败"); }
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok){
+        succeeded.push(f.name);
+        if (j.warnings?.length) importWarnings.push(f.name + "\n" + j.warnings.join("\n"));
+      } else failed.push(f.name + "\n" + (j.error || (r.status === 413 ? "文件过大" : "返回异常，请核对书库（HTTP " + r.status + "）")));
+    } catch (e){ failed.push(f.name + "\n连接中断，请核对书库后重试"); }
   }
-  toast("导入 " + ok + " / " + pendingUploads.length + " 本" +
-        (failed.length ? "；失败：" + failed[0] + (failed.length > 1 ? " 等 " + failed.length + " 本" : "") : "")+
-        (importWarnings.length?'；提示：'+importWarnings[0]:''), 7000);
+  $("#resultTitle").textContent = '导入结果 · 共 ' + pendingUploads.length + ' 本，成功 ' + succeeded.length + '，失败 ' + failed.length;
+  const rows = $("#resultRows");
+  rows.replaceChildren();
+  for (const [label,items] of [["✕ 失败",failed],["⚠ 已成功，有提示",importWarnings],["✓ 成功",succeeded]]){
+    if (!items.length) continue;
+    const heading = document.createElement("h3");
+    heading.textContent = label + "（" + items.length + "）";
+    rows.append(heading);
+    for (const item of items){
+      const line = document.createElement("p");
+      line.textContent = item;
+      rows.append(line);
+    }
+  }
+  $("#resultClose").onclick = () => $("#importResult").close();
+  $("#importResult").showModal();
+  rows.scrollTop = 0;
   pendingUploads = [];
   uploadBusy = false;
   $("#uploadForm").querySelectorAll("button,select").forEach(el => { el.disabled = false; });
